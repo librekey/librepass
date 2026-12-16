@@ -124,6 +124,22 @@ A future signed VHF bridge driver (kernel driver ↔ LibrePass user-mode process
 e.g. over a named pipe) would make the authenticator appear as a USB FIDO key
 to Windows Hello, Chromium and Firefox; see [roadmap.md](roadmap.md).
 
+## Desktop simulator (`librepass-sim`)
+
+`librepass-sim` is a GPUI application (`gpui-kit` 1.0) and builds on the same
+three OSes as the rest of the workspace:
+
+| OS | Build | Notes |
+|----|-------|-------|
+| macOS | Builds and runs (Apple Silicon / Intel) | verified on macOS |
+| Windows | `cargo check --target x86_64-pc-windows-msvc` passes on macOS when `llvm-rc` is on `PATH` (GPUI embeds a manifest resource); build natively on Windows | Windows GPUI backend (`gpui-platform-windows`) |
+| Linux | type-checked on a Linux host with the GPUI system dependencies (X11/Wayland, xkbcommon, Vulkan/GL headers) | `cargo check --target x86_64-unknown-linux-gnu` from macOS fails in `gpui-kit`'s native build scripts (no cross C compiler / system libraries) |
+
+The simulator does not need any of the virtual HID backends: it renders the
+token in its own window and optionally serves the device over the plain TCP
+CTAPHID bridge, which is platform-neutral. Input is handled by GPUI key events
+and mouse clicks, so the same code path works on all three platforms.
+
 ## Data directories
 
 | OS | Default data dir |

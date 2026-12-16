@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::device::{translate_report, Device};
+use crate::device::{Device, translate_report};
 use crate::error::Error;
 
 /// pid.codes open-source VID (same namespace as LibreKey).
@@ -122,8 +122,8 @@ pub fn open() -> Result<Box<dyn VirtualHid>, Error> {
 
 /// Pump host OUTPUT reports into the device and device responses back to the
 /// host until `shutdown` is set.
-pub fn run(
-    device: &mut Device,
+pub fn run<P: librekey_core::platform::Platform>(
+    device: &mut Device<P>,
     hid: &mut dyn VirtualHid,
     shutdown: &AtomicBool,
 ) -> Result<(), Error> {

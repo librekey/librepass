@@ -6,7 +6,10 @@ LibrePass is the desktop sibling of [LibreKey](../librekey), the open hardware
 FIDO2 security key. It reuses LibreKey's portable FIDO2/CTAP2 protocol core
 (`librekey-core`) and supplies everything a physical token normally provides on
 the host side: credential storage, user-presence confirmation, WebAuthn
-ceremony helpers and host-side transports.
+ceremony helpers and host-side transports. It ships two front-ends: a
+scriptable CLI (`librepass`) and a GPUI desktop simulator (`librepass-sim`)
+that looks and behaves like the hardware token — virtual keypad, 128×64 OLED
+and LED.
 
 ```
 ┌──────────────────────────── librepass-cli ────────────────────────────┐
@@ -49,6 +52,11 @@ ceremony helpers and host-side transports.
     `IOHIDUserDevice`, Windows via TCP fallback (see [platforms](docs/platforms.md)).
 - **Offline management** — list, inspect and remove credentials, encrypt an
   existing plaintext vault, reset (wipe) the vault.
+- **Desktop passkey simulator (`librepass-sim`)** — GPUI app (via `gpui-kit`)
+  emulating the LibreKey board: 4×3 keypad, 128×64 SSD1306-style OLED, status
+  LED, long-press menu, PIN entry with retries, plus a console for
+  register / sign-in / change-PIN and a live activity log. Supports onboard PIN
+  (`uv`) prompts end to end and can expose the same device over the TCP bridge.
 
 ## Quick start
 
@@ -75,6 +83,10 @@ librepass doctor
 
 # 4. Persistent daemon over TCP (works on Linux, macOS and Windows)
 librepass run --transport tcp --listen 127.0.0.1:3210 --presence ask
+
+# 5. Desktop passkey simulator: virtual keypad + OLED (GPUI)
+cargo run -p librepass-sim
+cargo run -p librepass-sim -- --vault ./sim-vault.dat --tcp 127.0.0.1:3210
 ```
 
 `register` and `login` print standard WebAuthn JSON
@@ -110,6 +122,65 @@ Default vault locations:
 | macOS | `~/Library/Application Support/librepass/vault.dat` |
 | Windows | `%APPDATA%\librepass\vault.dat` |
 
+## GUI simulator (`librepass-sim`)
+
+`librepass-sim` is a GPUI desktop app (built on `gpui-kit`) that turns the
+software authenticator into something that feels like the physical token.
+Its board logic is ported from LibreKey's own on-device UI
+(`librekey-ui` + firmware `board.rs`), so the screen text, key handling
+(15 ms debounce, 700 ms long press), PIN rules and menu behave the same as on
+the hardware.
+
+The window has two halves:
+
+- **Device card** — the 128×64 OLED (rendered pixel-for-pixel from the same
+  5×7 framebuffer the firmware uses, scaled 3×), a status LED (solid / slow /
+  fast blink), and a 4×3 keypad. Keys can be clicked with the mouse or typed
+  on the computer keyboard; holding a key fills a progress bar and becomes a
+  long press at 700 ms.
+- **Simulator console** — live authenticator status (credentials, PIN set,
+  retries, UV mode, current on-screen state), a WebAuthn ceremony form
+  (RP ID, user name, "Require user verification" toggle, **Register passkey**,
+  **Sign in**, **Change PIN**) and an activity log of every operation.
+
+Keypad controls (same on hardware and simulator):
+
+| Screen | Keys |
+|--------|------|
+| Idle | hold `#` → open menu |
+| Menu (`Change PIN`, `About`, `Back`) | `2` / `8` move, `#` select, `*` or `5` close |
+| Touch prompt (`Register?` / `Sign in?`) | `#` confirm, `*` deny |
+| PIN prompt | digits append, `*` backspace, hold `*` clear, `#` submit, hold `#` cancel |
+
+Keyboard mapping while the console text fields are not focused: `1`–`9`,
+`0`, `*` (or Backspace) and `#` (or Enter, Shift+3). `Esc` leaves a text field.
+
+Typical flows:
+
+1. **First registration with UV** — leave *Require user verification* on,
+   click **Register passkey**. The OLED asks for a new PIN (`SetFirst`), then
+   `Repeat PIN`, then the touch prompt `Register?`. Confirm with `#`.
+2. **Sign in** — click **Sign in**, enter the PIN on the keypad, confirm the
+   touch prompt. A wrong PIN decrements the retry counter shown on screen.
+3. **Change PIN** — hold `#` on the keypad to open the menu, pick
+   `Change PIN`, answer `Old PIN` / `New PIN` / `Repeat PIN`.
+4. **TCP bridge** — start with `--tcp 127.0.0.1:3210` and the same device is
+   reachable over CTAPHID/TCP (the log prints the bound address). Touch and PIN
+   prompts appear on the simulated board.
+
+Options:
+
+| Flag | Meaning |
+|------|---------|
+| `--vault PATH` | Vault file (default: the LibrePass data dir's `vault.dat`) |
+| `--passphrase PW` | Vault passphrase (env `LIBREPASS_PASSPHRASE`) |
+| `--client-pin` | Keep clientPIN mode instead of switching the vault to onboard PIN (`uv`) |
+| `--tcp HOST:PORT` | Also serve the same device over the CTAPHID-over-TCP bridge |
+
+By default the simulator switches a non-PIN vault to onboard PIN (`LKS2`
+`uv_mode = internal`) so `uv: true` requests exercise the on-device PIN
+flow; the mode is persisted in the vault.
+
 ## Library use
 
 ```rust
@@ -136,7 +207,20 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 The test suite covers vault encryption/tamper detection/atomicity, the
 register → login → verify flow, persistence across restarts, credProtect,
 presence policies and the TCP transport (including an interactive
-makeCredential with a confirmation prompt).
+makeCredential with a confirmation prompt). `librepass-sim` adds unit tests for
+the ported board logic (keypad, PIN entry, menu, display, `SimPlatform`) and
+integration tests that drive the full simulator through the keypad: onboard
+PIN provisioning + registration, sign-in with PIN, change PIN from the menu,
+wrong PIN and denial, and a raw CTAPHID `INIT` + `getInfo` round-trip through
+the TCP bridge.
+
+Cross-target checks: `librepass-core` and `librepass-cli` type-check for
+`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and
+`x86_64-pc-windows-gnu` without a cross toolchain. `librepass-sim` depends on
+`gpui-kit`/GPUI, whose build scripts need native platform tools: on macOS
+`--target x86_64-pc-windows-msvc` works when Homebrew's `llvm-rc` is on
+`PATH`; Linux and Windows builds are meant to be produced on the respective
+host.
 
 ## Documentation
 

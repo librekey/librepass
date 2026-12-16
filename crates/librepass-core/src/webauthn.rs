@@ -12,6 +12,8 @@ use librekey_core::crypto;
 use librekey_core::ctap2::{CMD_GET_ASSERTION, CMD_MAKE_CREDENTIAL};
 use serde::Serialize;
 
+use librekey_core::platform::Platform;
+
 use crate::b64url_encode;
 use crate::cbor::Value;
 use crate::device::Device;
@@ -79,6 +81,11 @@ pub struct RegistrationOptions {
     pub resident: bool,
     /// Optional `credProtect` extension level (1..=3).
     pub cred_protect: Option<u8>,
+    /// Request user verification (`uv = true`). In the simulator's onboard
+    /// PIN mode this prompts on the device: a fresh vault enters
+    /// `SetFirst`/`ConfirmNew` to provision the PIN, a provisioned vault
+    /// verifies it.
+    pub user_verification: bool,
     /// Credential IDs already registered for this RP (`excludeList`).
     pub exclude_credentials: Vec<Vec<u8>>,
 }
@@ -99,6 +106,7 @@ impl RegistrationOptions {
             challenge: Vec::new(),
             resident: true,
             cred_protect: None,
+            user_verification: false,
             exclude_credentials: Vec::new(),
         }
     }
@@ -143,7 +151,10 @@ impl Registration {
 }
 
 /// Simulate `navigator.credentials.create()` against the authenticator.
-pub fn register(device: &mut Device, opts: &RegistrationOptions) -> Result<Registration, Error> {
+pub fn register<P: Platform>(
+    device: &mut Device<P>,
+    opts: &RegistrationOptions,
+) -> Result<Registration, Error> {
     if opts.user_id.is_empty() || opts.user_id.len() > 64 {
         return Err(Error::InvalidInput(
             "user id must be 1..=64 bytes (CTAP2 limit)".into(),
@@ -225,7 +236,7 @@ pub fn register(device: &mut Device, opts: &RegistrationOptions) -> Result<Regis
         w.text("rk")?;
         w.bool(opts.resident)?;
         w.text("uv")?;
-        w.bool(false)?;
+        w.bool(opts.user_verification)?;
         Ok(())
     })?;
 
@@ -258,6 +269,9 @@ pub struct AssertionOptions {
     /// Allowed credential IDs. `None` performs a discoverable-credential
     /// lookup (`allowList` omitted) and returns the resident user handle.
     pub allow_credentials: Option<Vec<Vec<u8>>>,
+    /// Request user verification (`uv = true`): the device prompts for the
+    /// onboard PIN before asking for touch confirmation.
+    pub user_verification: bool,
 }
 
 impl AssertionOptions {
@@ -269,6 +283,7 @@ impl AssertionOptions {
             origin,
             challenge: Vec::new(),
             allow_credentials: None,
+            user_verification: false,
         }
     }
 }
@@ -308,7 +323,10 @@ impl Assertion {
 }
 
 /// Simulate `navigator.credentials.get()` against the authenticator.
-pub fn login(device: &mut Device, opts: &AssertionOptions) -> Result<Assertion, Error> {
+pub fn login<P: Platform>(
+    device: &mut Device<P>,
+    opts: &AssertionOptions,
+) -> Result<Assertion, Error> {
     let challenge = if opts.challenge.is_empty() {
         random_challenge()?
     } else {
@@ -353,12 +371,13 @@ pub fn login(device: &mut Device, opts: &AssertionOptions) -> Result<Assertion, 
         w.text("up")?;
         w.bool(true)?;
         w.text("uv")?;
-        w.bool(false)?;
+        w.bool(opts.user_verification)?;
         Ok(())
     })?;
 
     let resp = device.ctap2(CMD_GET_ASSERTION, &params)?;
-    let v = Value::parse(&resp).map_err(|e| Error::Protocol(format!("invalid getAssertion CBOR: {e:?}")))?;
+    let v = Value::parse(&resp)
+        .map_err(|e| Error::Protocol(format!("invalid getAssertion CBOR: {e:?}")))?;
 
     let credential_id = v
         .get(1)
@@ -462,9 +481,12 @@ fn parse_attestation_auth_data(fmt: &str, auth_data: &[u8]) -> Result<ParsedAtte
     rp_id_hash.copy_from_slice(&auth_data[..32]);
     let flags = auth_data[32];
     if flags & 0x40 == 0 {
-        return Err(Error::Protocol("AT flag not set in authenticator data".into()));
+        return Err(Error::Protocol(
+            "AT flag not set in authenticator data".into(),
+        ));
     }
-    let sign_count = u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+    let sign_count =
+        u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
     let mut aaguid = [0u8; 16];
     aaguid.copy_from_slice(&auth_data[37..53]);
     let cred_len = u16::from_be_bytes([auth_data[53], auth_data[54]]) as usize;
@@ -513,7 +535,9 @@ pub fn parse_cose_es256_key(cose: &[u8]) -> Result<([u8; 32], [u8; 32]), Error> 
         .and_then(Value::as_bytes)
         .ok_or_else(|| Error::Protocol("COSE key missing y".into()))?;
     if x.len() != 32 || y.len() != 32 {
-        return Err(Error::Protocol("COSE key coordinates must be 32 bytes".into()));
+        return Err(Error::Protocol(
+            "COSE key coordinates must be 32 bytes".into(),
+        ));
     }
     let mut xa = [0u8; 32];
     let mut ya = [0u8; 32];
@@ -548,8 +572,12 @@ pub fn verify_assertion(
         return Err(Error::Protocol("rpIdHash mismatch".into()));
     }
     let flags = authenticator_data[32];
-    let sign_count =
-        u32::from_be_bytes([authenticator_data[33], authenticator_data[34], authenticator_data[35], authenticator_data[36]]);
+    let sign_count = u32::from_be_bytes([
+        authenticator_data[33],
+        authenticator_data[34],
+        authenticator_data[35],
+        authenticator_data[36],
+    ]);
     let (x, y) = parse_cose_es256_key(cose_key)?;
     let client_data_hash = crypto::sha256(client_data_json);
     let mut msg = Vec::with_capacity(authenticator_data.len() + 32);

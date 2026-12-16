@@ -1,0 +1,931 @@
+//! GPUI window of the LibrePass simulator: a virtual passkey device (OLED +
+//! 4x3 keypad) on the left and a "Simulator Console" (WebAuthn operations,
+//! vault status, activity log) on the right.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, Bounds, Context, Div, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    KeyUpEvent, Keystroke, MouseButton, Render, SharedString, Window, canvas, div, fill, point, px,
+    rgb, size,
+};
+
+use crate::board::{DisplayBuffer, Key, LONG_PRESS_MS, ScreenState};
+use crate::sim::{LogLevel, Sim, SimEvent, SimStatus};
+
+// ---- palette -----------------------------------------------------------------
+
+const BG: u32 = 0x0b0e13;
+const TEXT: u32 = 0xe6eef8;
+const MUTED: u32 = 0x7a8799;
+const DIM: u32 = 0x56637a;
+const ACCENT: u32 = 0x6fd3ff;
+const OK: u32 = 0x74e0a4;
+const ERR: u32 = 0xff7b72;
+const OLED_PIXEL: u32 = 0xb9ecff;
+
+const OLED_SCALE: f32 = 3.0;
+const KEY_W: f32 = 130.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Rp,
+    User,
+}
+
+struct LogEntry {
+    time: String,
+    level: LogLevel,
+    text: String,
+}
+
+fn mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+/// Whether the status LED is lit at `now_ms` (board LED pattern codes).
+fn led_lit(led: u8, now_ms: u64) -> bool {
+    match led {
+        0 => false,
+        1 => true,
+        2 => (now_ms / 400) % 2 == 0,
+        3 => (now_ms / 120) % 2 == 0,
+        _ => false,
+    }
+}
+
+/// Map a GPUI keystroke to a phone-keypad key.
+///
+/// Digits map directly, `*` is `Shift+8` (or the `*` key itself), `#` is
+/// `Shift+3`; `Enter` doubles as `#` and `Backspace` as `*`. The typed
+/// character (`key_char`) wins when the OS reports it, so non-US layouts work
+/// as long as they can produce the character.
+fn key_from_keystroke(ks: &Keystroke) -> Option<Key> {
+    if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+        return None;
+    }
+    if let Some(s) = ks.key_char.as_deref()
+        && let Some(c) = s.chars().next()
+        && let Some(k) = Key::from_char(c)
+    {
+        return Some(k);
+    }
+    let key = ks.key.as_str();
+    if key.len() == 1 {
+        let c = key.chars().next()?;
+        if let Some(k) = Key::from_char(c) {
+            return Some(k);
+        }
+        if ks.modifiers.shift {
+            // Layouts where the shifted symbol is not reported in key_char.
+            if c == '8' {
+                return Some(Key::KStar);
+            }
+            if c == '3' {
+                return Some(Key::KHash);
+            }
+        }
+    }
+    match key {
+        "enter" | "return" => Some(Key::KHash),
+        "backspace" | "delete" => Some(Key::KStar),
+        _ => None,
+    }
+}
+
+/// Virtual SSD1306 panel: paints each lit run of pixels as a quad.
+fn oled_canvas(fb: DisplayBuffer) -> AnyElement {
+    let mut runs: Vec<(i32, i32, i32)> = Vec::new();
+    for y in 0..64 {
+        let mut x = 0;
+        while x < 128 {
+            if fb.get_pixel(x, y) {
+                let start = x;
+                while x < 128 && fb.get_pixel(x, y) {
+                    x += 1;
+                }
+                runs.push((start, y, x - start));
+            } else {
+                x += 1;
+            }
+        }
+    }
+    let pixel = rgb(OLED_PIXEL);
+    let scale = OLED_SCALE;
+    canvas(
+        move |bounds, _window, _cx| bounds,
+        move |bounds, _prepaint, window, _cx| {
+            for &(x, y, len) in &runs {
+                let origin = point(
+                    bounds.origin.x + px(x as f32 * scale),
+                    bounds.origin.y + px(y as f32 * scale),
+                );
+                let cell = Bounds::new(origin, size(px(len as f32 * scale), px(scale)));
+                window.paint_quad(fill(cell, pixel));
+            }
+        },
+    )
+    .w(px(128.0 * OLED_SCALE))
+    .h(px(64.0 * OLED_SCALE))
+    .into_any_element()
+}
+
+// ---- view --------------------------------------------------------------------
+
+pub struct SimView {
+    sim: Sim,
+    focus: FocusHandle,
+    started: Instant,
+    // device mirror
+    fb: DisplayBuffer,
+    fb_gen: u32,
+    screen_state: ScreenState,
+    led: u8,
+    led_lit: bool,
+    pressed: [Option<Instant>; 12],
+    // console
+    rp_input: String,
+    user_input: String,
+    field_focus: Option<Field>,
+    require_uv: bool,
+    status: SimStatus,
+    log: VecDeque<LogEntry>,
+}
+
+impl Focusable for SimView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SimView {
+    pub fn new(sim: Sim, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let mut view = Self {
+            sim,
+            focus,
+            started: Instant::now(),
+            fb: DisplayBuffer::new(),
+            fb_gen: u32::MAX,
+            screen_state: ScreenState::Idle,
+            led: 0,
+            led_lit: false,
+            pressed: [None; 12],
+            rp_input: "example.com".to_string(),
+            user_input: "alice".to_string(),
+            field_focus: None,
+            require_uv: true,
+            status: SimStatus::default(),
+            log: VecDeque::new(),
+        };
+        view.ingest();
+        spawn_ui_pump(cx);
+        view
+    }
+
+    /// Pull events and snapshot changes from the simulator. Returns true when
+    /// anything visually relevant changed.
+    fn ingest(&mut self) -> bool {
+        let mut dirty = false;
+        while let Some(ev) = self.sim.try_recv_event() {
+            match ev {
+                SimEvent::Log(level, text) => {
+                    self.push_log(level, text);
+                    dirty = true;
+                }
+                SimEvent::Status(status) => {
+                    if self.status != status {
+                        self.status = status;
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        let snap = self.sim.snapshot();
+        if snap.generation != self.fb_gen {
+            self.fb_gen = snap.generation;
+            self.fb = snap.screen;
+            self.screen_state = snap.state;
+            dirty = true;
+        }
+        if snap.led != self.led {
+            self.led = snap.led;
+            dirty = true;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let lit = led_lit(self.led, now_ms);
+        if lit != self.led_lit {
+            self.led_lit = lit;
+            dirty = true;
+        }
+        if self.pressed.iter().any(|p| p.is_some()) {
+            dirty = true; // hold-progress bars animate
+        }
+        dirty
+    }
+
+    fn push_log(&mut self, level: LogLevel, text: impl Into<String>) {
+        let secs = self.started.elapsed().as_secs();
+        let time = format!("{:02}:{:02}", secs / 60, secs % 60);
+        self.log.push_back(LogEntry {
+            time,
+            level,
+            text: text.into(),
+        });
+        while self.log.len() > 200 {
+            self.log.pop_front();
+        }
+    }
+
+    fn field_mut(&mut self, field: Field) -> &mut String {
+        match field {
+            Field::Rp => &mut self.rp_input,
+            Field::User => &mut self.user_input,
+        }
+    }
+
+    fn focus_field(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+        self.field_focus = Some(field);
+        self.sim.release_all();
+        for slot in self.pressed.iter_mut() {
+            *slot = None;
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    // ---- key handling -----------------------------------------------------
+
+    fn press_key(&mut self, key: Key, cx: &mut Context<Self>) {
+        let idx = key.index() as usize;
+        if self.pressed[idx].is_some() {
+            return;
+        }
+        self.pressed[idx] = Some(Instant::now());
+        self.field_focus = None;
+        self.sim.key_down(key);
+        cx.notify();
+    }
+
+    fn release_key(&mut self, key: Key, cx: &mut Context<Self>) {
+        let idx = key.index() as usize;
+        if self.pressed[idx].take().is_some() {
+            self.sim.key_up(key);
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        // A focused text field consumes typing.
+        if let Some(field) = self.field_focus {
+            if ks.key == "escape" || ks.key == "enter" {
+                self.field_focus = None;
+                cx.notify();
+                return;
+            }
+            if ks.key == "backspace" {
+                self.field_mut(field).pop();
+                cx.notify();
+                return;
+            }
+            if !ks.modifiers.control
+                && !ks.modifiers.platform
+                && let Some(s) = ks.key_char.as_deref()
+                && let Some(c) = s.chars().next()
+                && !c.is_control()
+            {
+                let buf = self.field_mut(field);
+                if buf.chars().count() < 64 {
+                    buf.push(c);
+                }
+                cx.notify();
+            }
+            return;
+        }
+        if ev.is_held {
+            return; // OS key repeat: the scanner already sees the held key
+        }
+        if let Some(key) = key_from_keystroke(ks) {
+            self.press_key(key, cx);
+        }
+    }
+
+    fn on_key_up(&mut self, ev: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_focus.is_some() {
+            return;
+        }
+        if let Some(key) = key_from_keystroke(&ev.keystroke) {
+            self.release_key(key, cx);
+        }
+    }
+
+    // ---- console actions --------------------------------------------------
+
+    fn on_register(&mut self, cx: &mut Context<Self>) {
+        self.field_focus = None;
+        let rp = self.rp_input.trim().to_string();
+        let user = self.user_input.trim().to_string();
+        if rp.is_empty() || user.is_empty() {
+            self.push_log(LogLevel::Err, "Enter an RP ID and a user name first");
+            cx.notify();
+            return;
+        }
+        self.sim.register(&rp, &user, self.require_uv);
+        cx.notify();
+    }
+
+    fn on_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.field_focus = None;
+        let rp = self.rp_input.trim().to_string();
+        if rp.is_empty() {
+            self.push_log(LogLevel::Err, "Enter an RP ID first");
+            cx.notify();
+            return;
+        }
+        self.sim.sign_in(&rp, self.require_uv);
+        cx.notify();
+    }
+
+    fn on_change_pin(&mut self, cx: &mut Context<Self>) {
+        self.field_focus = None;
+        self.sim.change_pin();
+        cx.notify();
+    }
+
+    // ---- rendering: device ------------------------------------------------
+
+    fn render_device(&self, cx: &mut Context<Self>) -> Div {
+        let stroke = rgb(0x283041);
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(14.))
+            .p(px(22.))
+            .bg(rgb(0x151a23))
+            .border_1()
+            .border_color(stroke)
+            .rounded(px(30.))
+            .child(self.render_device_header())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .bg(rgb(0x04070c))
+                    .border_1()
+                    .border_color(rgb(0x1b2330))
+                    .rounded(px(14.))
+                    .child(oled_canvas(self.fb.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x4f5d72))
+                            .child("SSD1306 128×64 · onboard PIN · USB"),
+                    ),
+            )
+            .child(self.render_keypad(cx))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64718a))
+                    .child("Hold # 0.7 s = menu · Hold * = clear PIN · Hold # in PIN = cancel"),
+            )
+    }
+
+    fn render_device_header(&self) -> Div {
+        let led_color = if self.led == 0 {
+            rgb(0x333c4a)
+        } else if self.led_lit {
+            rgb(0x86ecb0)
+        } else {
+            rgb(0x1c3a2e)
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w(px(KEY_W * 3.0 + 20.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().w(px(9.)).h(px(9.)).rounded(px(999.)).bg(led_color))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xe8f0fa))
+                            .child("LIBREPASS"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64718a))
+                    .child("passkey simulator"),
+            )
+    }
+
+    fn render_keypad(&self, cx: &mut Context<Self>) -> Div {
+        let mut rows = div().flex().flex_col().gap(px(10.));
+        for row in 0..4usize {
+            let mut r = div().flex().flex_row().gap(px(10.));
+            for col in 0..3usize {
+                let key = Key::ALL[row * 3 + col];
+                r = r.child(self.render_key(key, cx));
+            }
+            rows = rows.child(r);
+        }
+        rows
+    }
+
+    fn render_key(&self, key: Key, cx: &mut Context<Self>) -> impl IntoElement {
+        let idx = key.index() as usize;
+        let hold = self.pressed[idx]
+            .map(|t| (t.elapsed().as_secs_f32() / (LONG_PRESS_MS as f32 / 1000.0)).clamp(0.0, 1.0));
+        let down = hold.is_some();
+        let bg = if down { rgb(0x1e5a77) } else { rgb(0x222a37) };
+        let border = if down { rgb(0x58b7e0) } else { rgb(0x364154) };
+        let fg = if down { rgb(0xffffff) } else { rgb(0xdbe6f2) };
+        let mut el = div()
+            .id(idx)
+            .w(px(KEY_W))
+            .h(px(54.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(12.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .border_b_2()
+            .text_xl()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(if down { rgb(0x1e5a77) } else { rgb(0x2a3446) }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &gpui_kit::MouseDownEvent, _window, cx| {
+                    this.press_key(key, cx)
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &gpui_kit::MouseUpEvent, _window, cx| {
+                    this.release_key(key, cx)
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &gpui_kit::MouseUpEvent, _window, cx| {
+                    this.release_key(key, cx)
+                }),
+            )
+            .child(key.as_char().to_string());
+        if let Some(frac) = hold {
+            let fill_color = if frac >= 1.0 {
+                rgb(0x86ecb0) // long-press armed
+            } else {
+                rgb(0x8fe3ff)
+            };
+            el = el.child(
+                div()
+                    .absolute()
+                    .left(px(9.))
+                    .bottom(px(6.))
+                    .w(px((KEY_W - 18.0) * frac))
+                    .h(px(3.))
+                    .rounded(px(2.))
+                    .bg(fill_color),
+            );
+        }
+        el
+    }
+
+    // ---- rendering: console -----------------------------------------------
+
+    fn render_console(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .gap(px(14.))
+            .p(px(22.))
+            .bg(rgb(0x0f141c))
+            .border_1()
+            .border_color(rgb(0x1c2432))
+            .rounded(px(18.))
+            .child(self.render_console_header())
+            .child(self.render_status_chips())
+            .child(self.render_ceremony_card(cx))
+            .child(self.render_log())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("Keyboard: 1–9 · 0 · * (Shift+8) · # (Shift+3 / Enter) · Backspace = * · click or hold key caps for long-press"),
+            )
+    }
+
+    fn render_console_header(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Simulator Console"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Drive the passkey from here — every prompt appears on the OLED and is answered with the keypad."),
+            )
+    }
+
+    fn chip(&self, label: &'static str, value: impl Into<SharedString>, dot: Option<u32>) -> Div {
+        let mut el = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .bg(rgb(0x151c27))
+            .border_1()
+            .border_color(rgb(0x232d3d))
+            .px(px(9.))
+            .py(px(5.));
+        if let Some(color) = dot {
+            el = el.child(div().w(px(6.)).h(px(6.)).rounded(px(999.)).bg(rgb(color)));
+        }
+        el.child(div().text_xs().text_color(rgb(MUTED)).child(label))
+            .child(div().text_xs().text_color(rgb(TEXT)).child(value.into()))
+    }
+
+    fn render_status_chips(&self) -> Div {
+        let vault = self
+            .sim
+            .vault_path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "vault.dat".to_string());
+        let pin = if self.status.pin_set {
+            format!("set · {} retries", self.status.pin_retries)
+        } else {
+            "not set".to_string()
+        };
+        let uv = if self.status.uv_internal {
+            "onboard PIN (uv)"
+        } else {
+            "clientPIN"
+        };
+        let creds = format!(
+            "{} ({} resident)",
+            self.status.cred_count, self.status.resident_count
+        );
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(self.chip("vault", vault, None))
+            .child(self.chip("credentials", creds, None))
+            .child(self.chip(
+                "PIN",
+                pin,
+                Some(if self.status.pin_set {
+                    0x74e0a4
+                } else {
+                    0x8a6d3b
+                }),
+            ))
+            .child(self.chip("UV mode", uv, None))
+            .child(self.chip(
+                "device",
+                self.screen_state.summary(),
+                Some(match &self.screen_state {
+                    ScreenState::Idle => 0x3d4757,
+                    _ => 0x6fd3ff,
+                }),
+            ))
+    }
+
+    fn render_text_field(
+        &self,
+        field: Field,
+        label: &'static str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let focused = self.field_focus == Some(field);
+        let shown = if focused {
+            format!("{value}▏")
+        } else if value.is_empty() {
+            "—".to_string()
+        } else {
+            value.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .flex_1()
+            .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+            .child(
+                div()
+                    .id(match field {
+                        Field::Rp => "field-rp",
+                        Field::User => "field-user",
+                    })
+                    .h(px(34.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(8.))
+                    .bg(rgb(0x0c1118))
+                    .border_1()
+                    .border_color(if focused { rgb(ACCENT) } else { rgb(0x273143) })
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(if value.is_empty() && !focused {
+                        rgb(0x4b586b)
+                    } else {
+                        rgb(TEXT)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &gpui_kit::MouseDownEvent, window, cx| {
+                            this.focus_field(field, window, cx)
+                        }),
+                    )
+                    .child(shown),
+            )
+    }
+
+    fn render_ceremony_card(&self, cx: &mut Context<Self>) -> Div {
+        let uv_on = self.require_uv;
+        let toggle = div()
+            .id("uv-toggle")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &gpui_kit::MouseDownEvent, _window, cx| {
+                    this.require_uv = !this.require_uv;
+                    this.field_focus = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(16.))
+                    .h(px(16.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if uv_on { rgb(ACCENT) } else { rgb(0x364154) })
+                    .bg(if uv_on { rgb(ACCENT) } else { rgb(0x0c1118) })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(0x06131d))
+                    .child(if uv_on { "✓" } else { "" }),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(if uv_on { rgb(TEXT) } else { rgb(0xa8b4c4) })
+                    .child("Require user verification (PIN)"),
+            );
+
+        let hint = if self.require_uv && !self.status.pin_set {
+            "UV is on and no PIN is set yet: Register provisions the onboard PIN (New PIN → Repeat PIN → Confirm)."
+        } else if self.require_uv {
+            "UV is on: the device asks for the onboard PIN before confirming with #."
+        } else {
+            "UV is off: the device only asks for touch confirmation (# Confirm / * Deny)."
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(14.))
+            .rounded(px(12.))
+            .bg(rgb(0x131923))
+            .border_1()
+            .border_color(rgb(0x222c3b))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("WebAuthn ceremony"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.))
+                    .child(self.render_text_field(Field::Rp, "RP ID", &self.rp_input, cx))
+                    .child(self.render_text_field(Field::User, "User name", &self.user_input, cx)),
+            )
+            .child(toggle)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(self.action_btn(
+                        "btn-register",
+                        "Register passkey",
+                        true,
+                        Self::on_register,
+                        cx,
+                    ))
+                    .child(self.action_btn("btn-sign-in", "Sign in", false, Self::on_sign_in, cx))
+                    .child(self.action_btn(
+                        "btn-change-pin",
+                        "Change PIN",
+                        false,
+                        Self::on_change_pin,
+                        cx,
+                    )),
+            )
+            .child(div().text_xs().text_color(rgb(DIM)).child(hint))
+    }
+
+    fn action_btn(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        primary: bool,
+        on: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (bg, hover_bg, fg, border) = if primary {
+            (rgb(0x63d2ff), rgb(0x84dcff), rgb(0x06131d), rgb(0x9be5ff))
+        } else {
+            (rgb(0x1a2433), rgb(0x243146), rgb(0xd9e6f5), rgb(0x2f3d52))
+        };
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(34.))
+            .px(px(12.))
+            .rounded(px(8.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &gpui_kit::MouseDownEvent, _window, cx| on(this, cx)),
+            )
+            .child(label)
+    }
+
+    fn render_log(&self) -> Div {
+        let mut list = div().flex().flex_col().gap(px(4.));
+        for entry in self.log.iter().rev().take(11) {
+            let color = match entry.level {
+                LogLevel::Info => rgb(0x9aa8bc),
+                LogLevel::Ok => rgb(OK),
+                LogLevel::Err => rgb(ERR),
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(mono_font())
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(entry.time.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(mono_font())
+                            .text_xs()
+                            .text_color(color)
+                            .child(entry.text.clone()),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(12.))
+            .bg(rgb(0x0c1118))
+            .border_1()
+            .border_color(rgb(0x1d2634))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Activity"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(format!("{} event(s)", self.log.len())),
+                    ),
+            )
+            .child(list)
+    }
+}
+
+impl Render for SimView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &gpui_kit::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .w(px(520.))
+                    .h_full()
+                    .flex_none()
+                    .child(self.render_device(cx)),
+            )
+            .child(self.render_console(cx))
+    }
+}
+
+/// Start the periodic UI pump (consumes simulator events and screen snapshots).
+pub fn spawn_ui_pump(cx: &mut Context<SimView>) {
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let alive = this
+                .update(cx, |view, cx| {
+                    if view.ingest() {
+                        cx.notify();
+                    }
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        }
+    })
+    .detach();
+}

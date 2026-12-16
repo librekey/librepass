@@ -17,7 +17,7 @@ use librekey_core::authenticator::{
     Authenticator, BROADCAST_CID, HID_PACKET_SIZE, UP_TIMEOUT_MS, hid_cmd,
 };
 use librekey_core::ctap2::CMD_GET_INFO;
-use librekey_core::platform::TransportId;
+use librekey_core::platform::{Platform, TransportId};
 use librekey_core::router::Router;
 
 use crate::error::{DeviceError, Error};
@@ -33,8 +33,13 @@ struct Incoming {
 }
 
 /// The software passkey authenticator (vault + platform + protocol router).
-pub struct Device {
-    router: Router<FileStorage, DesktopPlatform>,
+///
+/// `P` is the `librekey-core` [`Platform`] implementation that answers the
+/// user-interaction seam. It defaults to [`DesktopPlatform`] (stdin presence /
+/// automatic approval); the GPUI simulator plugs in a board platform (keypad
+/// + OLED) so touch prompts and onboard PIN entry happen on a virtual device.
+pub struct Device<P: Platform = DesktopPlatform> {
+    router: Router<FileStorage, P>,
     start: Instant,
     channel: Option<u32>,
     nonce_counter: u64,
@@ -42,7 +47,7 @@ pub struct Device {
     keepalives: Vec<u8>,
 }
 
-impl Device {
+impl Device<DesktopPlatform> {
     /// Open the vault at `vault_path` and prepare the authenticator.
     ///
     /// Decryption happens here (before the protocol engine loads its state),
@@ -57,8 +62,11 @@ impl Device {
         let platform = DesktopPlatform::new(presence);
         Ok(Self::from_storage(storage, platform))
     }
+}
 
-    pub fn from_storage(storage: FileStorage, platform: DesktopPlatform) -> Self {
+impl<P: Platform> Device<P> {
+    /// Build a device from an opened vault and any [`Platform`] implementation.
+    pub fn from_storage(storage: FileStorage, platform: P) -> Self {
         Self {
             router: Router::new(storage, platform),
             start: Instant::now(),
@@ -74,15 +82,15 @@ impl Device {
     }
 
     /// The CTAP2 engine behind the router.
-    pub fn engine(&self) -> &Authenticator<FileStorage, DesktopPlatform> {
+    pub fn engine(&self) -> &Authenticator<FileStorage, P> {
         self.router.engine()
     }
 
-    pub fn engine_mut(&mut self) -> &mut Authenticator<FileStorage, DesktopPlatform> {
+    pub fn engine_mut(&mut self) -> &mut Authenticator<FileStorage, P> {
         self.router.engine_mut()
     }
 
-    pub fn platform(&self) -> &DesktopPlatform {
+    pub fn platform(&self) -> &P {
         self.router.engine().platform_ref()
     }
 

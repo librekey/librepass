@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/librepass-core", "crates/librepass-cli"]
+members = ["crates/librepass-core", "crates/librepass-cli", "crates/librepass-sim"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 librekey-core = { path = "../librekey/crates/librekey-core" }
 librepass-core = { path = "crates/librepass-core" }
+gpui-kit = "1.0.0"
 
 aes-gcm = "0.10.3"
 base64 = "0.22"

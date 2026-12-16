@@ -1,0 +1,26 @@
+[package]
+name = "librepass-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPUI desktop simulator for the LibrePass software passkey: virtual keypad + SSD1306 OLED driven by the librekey-core board platform seam"
+
+[lib]
+name = "librepass_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "librepass-sim"
+path = "src/main.rs"
+
+[dependencies]
+librepass-core.workspace = true
+librekey-core.workspace = true
+
+clap.workspace = true
+getrandom.workspace = true
+gpui-kit.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

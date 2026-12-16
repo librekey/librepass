@@ -1,11 +1,12 @@
 # Architecture
 
-LibrePass is split into two crates that live in one Cargo workspace:
+LibrePass is split into three crates that live in one Cargo workspace:
 
 | Crate | Type | Responsibility |
 |-------|------|----------------|
 | `crates/librepass-core` | library | vault, platform seam, device driver, WebAuthn simulation, transports |
 | `crates/librepass-cli` | binary `librepass` | command-line interface |
+| `crates/librepass-sim` | library + binary `librepass-sim` | GPUI hardware-token simulator: virtual keypad + OLED + `SimPlatform` |
 
 The protocol layer (CTAPHID link, CTAP2 commands, CBOR, crypto, state
 serialization) is **not** duplicated here: it comes from `librekey-core` in the
@@ -25,7 +26,13 @@ host transports.
   `Auto` confirms touch prompts immediately, `Deny` always declines,
   `Interactive` waits for a `PresenceSignal` (shared `AtomicBool`/`AtomicU8`)
   that a UI thread — the CLI's stdin prompt or a test — approves or cancels.
-- **`device`** — `Device` wraps `librekey_core::router::Router<FileStorage, DesktopPlatform>`.
+- **`device`** — `Device<P: Platform = DesktopPlatform>` wraps
+  `librekey_core::router::Router<FileStorage, P>`. The platform is a type
+  parameter so the simulator (or any other board/UI) can plug in its own
+  `Platform` implementation; `librepass-core` helpers (`webauthn::register/login`,
+  `transport::tcp::serve`, `transport::hid::run`) are generic over `P` too.
+  `Device::open` is only defined for the default `DesktopPlatform`; other
+  platforms are built with `Device::from_storage(storage, platform)`.
   - `transact(cid, cmd, payload)` frames a CTAPHID message on the host side,
     pumps `Router::on_report` / `tick` / `next_packet` and reassembles the reply
     (collecting keepalives).
@@ -122,6 +129,67 @@ direction**, identical to what a USB interrupt pipe would carry.
   reports from `poll()`. While the authenticator waits for user presence the
   loop keeps ticking (every 2 ms) so keepalives and the final response are
   forwarded as soon as the user confirms, cancels or the operation times out.
+
+## `librepass-sim` (GPUI simulator)
+
+The simulator turns the software authenticator into a virtual hardware token
+using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
+
+- **`board::keypad`** — 4×3 keypad scanner: 12-bit raw key mask → debounced
+  `KeyEvent::Pressed` / `KeyEvent::LongPressed` (15 ms debounce, 700 ms long
+  press). `Key::ALL` uses the physical order `1..9, *, 0, #`.
+- **`board::pin_entry`** — PIN entry state machine (`PinEntry`, `PinAction`,
+  4–63 digits), ported from `librekey-ui` with the same wipe-on-drop handling.
+- **`board::menu`** — on-device menu (`Change PIN`, `About`, `Back`); LibreKey's
+  `Unpair BLE` entry is replaced by `About` because LibrePass has no BLE radio.
+- **`board::display`** — 128×64 SSD1306 framebuffer (page layout, 5×7 font) and
+  screen renderers: idle (`LibrePass / Passkey / Hold # = menu`), touch prompt,
+  PIN prompt, menu and transient messages. Screen text for touch/PIN prompts is
+  produced by `librekey_core::ui::render` with `UiProfile::Display`, so the
+  wording matches the hardware.
+- **`board::platform`** — `SharedBoard` (lock-free key mask + published screen
+  snapshot), `SimPlatform: Platform` and the `Board` state machine:
+  - `fill_random` from the OS RNG, `set_prompt` latches the active prompt,
+    `poll_user` returns `UserEvent::{Confirm, Deny, Pin(...)}` based on key
+    input — `Prompt::Touch` is answered with `#`/`*`, `Prompt::Pin` by the PIN
+    entry state machine (with `PinPurpose::{SetFirst, ConfirmNew, Verify, ChangeOld, ChangeNew, ChangeNewConfirm}`).
+  - Idle: hold `#` opens the menu; menu: `2`/`8` move, `#` select, `*`/`5`
+    close. Menu actions are drained by the device thread.
+  - Transient toasts (`PIN UPDATED`, `PIN FAILED`, `NO PIN SET`, `PIN BLOCKED`,
+    `BUSY`, `ABOUT`) are generated from `CtapError`s and menu actions and
+    expire after 2 s.
+  - `render()` republishes the framebuffer / LED on every state change; the UI
+    reads a `BoardSnapshot { generation, screen, state, led }`.
+- **`sim`** — `Sim` is the UI-side handle to a background **device thread**:
+  - owns `Device<SimPlatform>` (vault opened synchronously in `Sim::spawn`,
+    so passphrase errors surface before the window opens);
+  - executes commands from the UI (`Register`, `SignIn`, `StartChangePin`)
+    through `librepass_core::webauthn::{register, login}` and
+    `Authenticator::start_change_pin`;
+  - calls `Device::poll` every 4 ms, runs the idle-time board poll, drains the
+    change-PIN result and menu actions, and reports `SimEvent::Log` and
+    `SimEvent::Status` back to the UI;
+  - exposes deterministic test helpers (`key_down/key_up`, `tap`, `hold`,
+    `type_keys`, `snapshot`, `recv_event_timeout`).
+  - **Onboard PIN**: when `SimConfig::onboard_pin` is set (the default) and the
+    vault has no PIN, `spawn` switches `uv_mode` to internal, so `uv: true`
+    registrations go through `SetFirst` → `ConfirmNew` → touch confirm and
+    `uv: true` assertions through `Verify` → touch confirm.
+  - **TCP bridge**: with `SimConfig::tcp_addr` the device is wrapped in
+    `Arc<Mutex<Device<SimPlatform>>>` and served by
+    `librepass_core::transport::tcp::serve` on a dedicated thread; the bound
+    address is logged.
+- **`ui`** — GPUI view (`SimView`, built with `gpui-kit` 1.0):
+  - **Device card**: LED indicator, OLED canvas (framebuffer painted as
+    horizontal runs of lit pixels, scaled 3×) and the 4×3 keypad. Key caps
+    respond to mouse down/up and to computer-keyboard presses (`1`–`9`, `0`,
+    `*`/Backspace, `#`/Enter/Shift+3); the held-key progress bar becomes a long
+    press at 700 ms.
+  - **Simulator console**: status chips, WebAuthn ceremony form (RP ID, user
+    name, UV toggle, Register / Sign in / Change PIN), and an activity log.
+  - A 16 ms background timer pumps `SimEvent`s / board snapshots into the view
+    (`spawn_ui_pump`) so LED blinking, toasts and log updates animate without
+    user input.
 
 ## `librekey-core` reuse
 

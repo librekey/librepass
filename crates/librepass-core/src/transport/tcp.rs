@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use librekey_core::HID_PACKET_SIZE;
+use librekey_core::platform::Platform;
 
-use crate::device::{translate_report, Device};
+use crate::device::{Device, translate_report};
 use crate::error::Error;
 
 /// Bind a CTAPHID-over-TCP listener on `addr`.
@@ -34,8 +35,8 @@ pub fn bind(addr: &str) -> Result<TcpListener, Error> {
 /// Each client connection gets its own thread; all connections share one
 /// authenticator behind `device` (the CTAPHID layer supports up to four
 /// channels). The function returns when the shutdown flag is raised.
-pub fn serve(
-    device: Arc<Mutex<Device>>,
+pub fn serve<P: Platform + Send + 'static>(
+    device: Arc<Mutex<Device<P>>>,
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), Error> {
@@ -57,9 +58,9 @@ pub fn serve(
     Ok(())
 }
 
-fn handle_connection(
+fn handle_connection<P: Platform + Send + 'static>(
     mut stream: TcpStream,
-    device: Arc<Mutex<Device>>,
+    device: Arc<Mutex<Device<P>>>,
     shutdown: Arc<AtomicBool>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));

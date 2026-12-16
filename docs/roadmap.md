@@ -2,8 +2,20 @@
 
 ## Implemented (current milestone)
 
-- Cross-platform workspace (`librepass-core` + `librepass-cli`) reusing
-  `librekey-core` for CTAPHID/CTAP2.
+- Cross-platform workspace (`librepass-core` + `librepass-cli` +
+  `librepass-sim`) reusing `librekey-core` for CTAPHID/CTAP2.
+- **GPUI passkey simulator (`librepass-sim`)** built with `gpui-kit`:
+  - board UI ported from LibreKey (`keypad`, `pin_entry`, `menu`, `display`,
+    `SimPlatform`) — 4×3 keypad with debounce/long press, 128×64 SSD1306
+    framebuffer, LED, on-screen menu (`Change PIN`, `About`), toasts;
+  - `Sim` device thread driving `Device<SimPlatform>` from the UI: register,
+    sign in, change PIN, live status and activity log;
+  - onboard PIN (`uv`) provisioning and verification through the keypad
+    (`SetFirst` → `ConfirmNew` → touch, `Verify` → touch, retries shown on
+    screen, change PIN from the menu);
+  - optional CTAPHID-over-TCP bridge for the simulated device;
+  - tests: 23 board/controller unit tests + 3 keypad-driven integration flows
+    (including a raw `INIT` + `getInfo` round-trip through the bridge).
 - Encrypted vault: AES-256-GCM, PBKDF2-HMAC-SHA256 (100 000 iterations),
   AAD-authenticated header, fresh nonce per commit, atomic tmp→fsync→rename,
   `0600` on Unix, wipe on reset, plaintext→encrypted upgrade.
@@ -23,10 +35,13 @@
 
 ## Limitations
 
-- **PIN / user verification.** The desktop platform does not answer
-  `Prompt::Pin`; onboard PIN setup/entry is not wired into the CLI or a dialog.
-  Credentials registered with `credProtect` level 3 (which require UV) can be
-  created but cannot be asserted until PIN handling is added.
+- **PIN / user verification.** `librepass-sim`'s `SimPlatform` answers
+  `Prompt::Pin` (onboard PIN: setup, verification, change, retry counter) for
+  requests driven through the simulator. The CLI's `DesktopPlatform` still does
+  not implement `Prompt::Pin`, so `register/login --uv` and credentials
+  registered with `credProtect` level 3 are not yet usable from the CLI alone;
+  use the simulator or a WebAuthn request against the simulator's TCP bridge.
+  `clientPIN` (CTAP2 PIN/UV auth protocol) is not implemented by `librekey-core`.
 - **CTAP1/U2F** is not supported by `librekey-core` (CTAPHID_MSG returns
   INVALID_CMD); LibrePass is a passkey (CTAP2) authenticator.
 - **Windows virtual HID** is not available (needs a signed kernel VHF driver).
@@ -41,9 +56,11 @@
 1. **Native user-presence UI** — replace/augment the terminal prompt with a
    native dialog (or tray notification) per OS when `run` is used as a daemon;
    optionally expose the prompt through the TCP protocol or a control socket.
-2. **PIN / UV support** — drive `Prompt::Pin` from the CLI (PIN entry dialog),
-   complete `clientPIN` flows and onboard PIN (`LKS2` `uv_mode`), so
-   `credProtect` level 3 and UV-required operations work end to end.
+2. **PIN / UV support** — replay the simulator's `SimPlatform` PIN handling
+   in the CLI/desktop platform (PIN entry dialog, `--uv`), and add `clientPIN`
+   flows if `librekey-core` gains them, so `credProtect` level 3 and
+   UV-required operations work from the CLI too.
+   *(Onboard PIN setup/entry/change is done in `librepass-sim`.)*
 3. **Windows VHF bridge** — sign a KMDF Virtual HID Framework driver that
    forwards FIDO HID reports to/from the LibrePass process over a named pipe.
 4. **macOS distribution** — obtain `com.apple.developer.hid.virtual.device`,
