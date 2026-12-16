@@ -89,6 +89,20 @@ cargo run -p librepass-sim
 cargo run -p librepass-sim -- --vault ./sim-vault.dat --tcp 127.0.0.1:3210
 ```
 
+Or through the `justfile` (`just` prints the full recipe list):
+
+```sh
+just sim                 # run the simulator (debug)
+just sim-tcp 3210        # simulator + CTAPHID-over-TCP bridge on 127.0.0.1:3210
+just sim-fresh           # simulator on a throw-away vault instead of vault.dat
+just simr                # simulator, release build
+just cli demo            # CLI shortcuts: just cli <args>, just demo, just daemon
+just test                # cargo test --workspace (also: just test-sim, just test-core)
+just check               # cargo check --workspace --all-targets
+just check-cross         # cross-target type checks (Linux / Windows for core+cli, Windows for sim)
+just fmt                 # rustfmt only the changed .rs files (never `cargo fmt --all`)
+```
+
 `register` and `login` print standard WebAuthn JSON
 (`id`, `rawId`, `type`, `response.clientDataJSON`, … plus `publicKeyCose` for
 registrations), so the output can be verified with any RP library such as

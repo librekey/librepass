@@ -1,0 +1,116 @@
+# LibrePass 常用命令入口 —— `just` 列出全部 recipe
+# 运行 GUI 模拟器：just sim；跑测试：just test；CLI：just cli <子命令>
+
+set shell := ["bash", "-cu"]
+set positional-arguments
+
+root := justfile_directory()
+
+# 默认：列出所有命令
+default:
+    @just --list
+
+# ── 运行 GUI 模拟器（librepass-sim）────────────────────
+
+# 启动 GUI 模拟器（debug）；参数透传：just sim --tcp 127.0.0.1:3210 --vault ./sim-vault.dat
+sim *args:
+    cargo run -p librepass-sim -- "$@"
+
+# 启动 GUI 模拟器（release 构建）；参数透传同上
+simr *args:
+    cargo run --release -p librepass-sim -- "$@"
+
+# 启动 GUI 模拟器并同时开 CTAPHID-over-TCP 桥（默认端口 3210）；可改端口：just sim-tcp 3300
+sim-tcp port="3210" *args:
+    cargo run -p librepass-sim -- --tcp 127.0.0.1:{{port}} "$@"
+
+# 用隔离的临时 vault 启动模拟器（不碰默认数据目录的 vault.dat）；参数透传
+sim-fresh *args:
+    cargo run -p librepass-sim -- --vault "${TMPDIR:-/tmp}/librepass-sim-vault.dat" "$@"
+
+# ── 运行 CLI（librepass）────────────────────────────────
+
+# 运行 CLI 调试构建；参数透传：just cli demo、just cli list
+cli *args:
+    cargo run -p librepass-cli -- "$@"
+
+# 自带的演示流程：注册 → 登录 → 验签（临时 vault）
+demo:
+    cargo run -p librepass-cli -- demo
+
+# 常驻守护进程（TCP 传输，交互式确认）；可加参数：just daemon --listen 127.0.0.1:3210
+daemon *args:
+    cargo run -p librepass-cli -- run --transport tcp --presence ask "$@"
+
+# ── 构建 ────────────────────────────────────────────────
+
+# 构建整个 workspace
+build:
+    cargo build --workspace
+
+# 构建 release 版模拟器与 CLI
+build-release:
+    cargo build --release -p librepass-sim -p librepass-cli
+
+# ── 代码质量 ────────────────────────────────────────────
+
+# 快速类型检查（整个 workspace，含测试目标）
+check:
+    cargo check --workspace --all-targets
+
+# 跨平台类型检查：core/cli 对 Linux + 两种 Windows 目标，模拟器对 Windows(msvc)
+# （模拟器在 macOS 上交叉检查 Linux 需要交叉 C 工具链与系统库，故不在此列）
+check-cross: check-linux check-sim-windows
+
+# core + cli 对三个目标的类型检查（无需交叉链接器）
+check-linux:
+    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-unknown-linux-gnu
+    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-msvc
+    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-gnu
+
+# 模拟器对 windows-msvc 的类型检查；macOS 上 GPUI 需要 llvm-rc（Homebrew llvm 提供）
+check-sim-windows:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v llvm-rc >/dev/null 2>&1 && [ -d /opt/homebrew/opt/llvm/bin ]; then
+        export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+    fi
+    cargo check -p librepass-sim --all-targets --target x86_64-pc-windows-msvc
+
+# 只格式化本次改动/新增的 .rs 文件。
+# 不要用 cargo fmt --all：仓库整体没按 rustfmt 排版，而且它会顺着 path 依赖把 ../librekey 一起格式化。
+fmt:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    files=$( { git diff --name-only --diff-filter=ACMR HEAD -- '*.rs'; git ls-files -mo --exclude-standard -- '*.rs'; } | sort -u )
+    if [ -z "$files" ]; then echo "没有改动的 .rs 文件"; exit 0; fi
+    # 经标准输入逐个格式化：直接传文件名时 rustfmt 会顺着 mod 声明把整个 crate 都格式化
+    for f in $files; do
+        out=$(rustfmt --edition 2024 < "$f")
+        printf '%s\n' "$out" > "$f"
+    done
+    echo "已格式化: $files"
+
+# clippy（整个 workspace，全部目标）；可透传参数：just clippy -- -D warnings
+clippy *args:
+    cargo clippy --workspace --all-targets "$@"
+
+# ── 测试 ────────────────────────────────────────────────
+
+# 跑整个 workspace 的测试；可透传参数：just test -- --nocapture
+test *args:
+    cargo test --workspace "$@"
+
+# 只跑模拟器测试（板级单测 + 键盘驱动的集成流程）；可透传参数：just test-sim -- --nocapture
+test-sim *args:
+    cargo test -p librepass-sim "$@"
+
+# 只跑 core 的测试（vault / webauthn / TCP）
+test-core *args:
+    cargo test -p librepass-core "$@"
+
+# ── 清理 ────────────────────────────────────────────────
+
+# 清理构建产物
+clean:
+    cargo clean
