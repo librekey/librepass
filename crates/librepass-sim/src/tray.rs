@@ -68,8 +68,8 @@ fn icon_rgba() -> Vec<u8> {
             let keyhole = head || stem;
             if badge && !keyhole {
                 let i = ((y * N + x) * 4) as usize;
-                rgba[i] = 0x6f;
-                rgba[i + 1] = 0xd3;
+                rgba[i] = 0x63;
+                rgba[i + 1] = 0xd2;
                 rgba[i + 2] = 0xff;
                 rgba[i + 3] = 255;
             }
@@ -215,7 +215,7 @@ mod tests {
         // All opaque pixels share the accent colour.
         for (i, px) in rgba.chunks_exact(4).enumerate() {
             if px[3] == 255 {
-                assert_eq!(&px[..3], &[0x6f, 0xd3, 0xff], "pixel {i}");
+                assert_eq!(&px[..3], &[0x63, 0xd2, 0xff], "pixel {i}");
             }
         }
     }

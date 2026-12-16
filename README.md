@@ -346,6 +346,9 @@ host.
 - [docs/architecture.md](docs/architecture.md) — crates, modules, vault format, CTAPHID framing
 - [docs/platforms.md](docs/platforms.md) — Linux / macOS / Windows transport support
 - [docs/roadmap.md](docs/roadmap.md) — known limitations and next steps
+- [docs/progress.md](docs/progress.md) — development progress log (milestones, verification, plan)
+- [docs/design/product-gui.md](docs/design/product-gui.md) — `librepass-desktop` product GUI design
+- [docs/design/sim-gui.md](docs/design/sim-gui.md) — `librepass-sim` simulator UI design
 
 ## License
 

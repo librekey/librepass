@@ -64,8 +64,8 @@ fn icon_rgba() -> Vec<u8> {
             let keyhole = head || stem;
             if badge && !keyhole {
                 let i = ((y * N + x) * 4) as usize;
-                rgba[i] = 0x6f;
-                rgba[i + 1] = 0xd3;
+                rgba[i] = 0x63;
+                rgba[i + 1] = 0xd2;
                 rgba[i + 2] = 0xff;
                 rgba[i + 3] = 255;
             }
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(alpha(22, 28), 0);
         for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
             if px[3] == 255 {
-                assert_eq!(&px[..3], &[0x6f, 0xd3, 0xff], "pixel {i}");
+                assert_eq!(&px[..3], &[0x63, 0xd2, 0xff], "pixel {i}");
             }
         }
     }

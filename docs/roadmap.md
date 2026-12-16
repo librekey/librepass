@@ -1,5 +1,9 @@
 # Roadmap and known limitations
 
+> Milestone log and verification status: [progress.md](progress.md).
+> UI designs (shared palette/tray icon): [design/product-gui.md](design/product-gui.md),
+> [design/sim-gui.md](design/sim-gui.md).
+
 ## Implemented (current milestone)
 
 - Cross-platform workspace (`librepass-core` + `librepass-cli` +

@@ -2,6 +2,9 @@
 
 状态：设计稿（v1，M1 已实现）· 目标平台：Linux / macOS / Windows · 技术栈：Rust + GPUI（`gpui-kit`）
 
+> 开发进度见 [../progress.md](../progress.md)；模拟器 UI 设计见 [sim-gui.md](sim-gui.md)
+> （两者共用同一套设计 token 与托盘图标）。
+
 > 本文描述的是**面向最终用户的产品应用**（暂命名 `librepass-desktop`），
 > 不是现有的 `librepass-sim` 开发者模拟器。模拟器保留：它复刻 LibreKey
 > 硬件的 4×3 键盘 / 128×64 OLED，用于验证固件交互；产品应用不再展示假硬件，

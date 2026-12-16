@@ -25,13 +25,15 @@ use crate::tray::{self, TrayCommand};
 
 // ---- palette -----------------------------------------------------------------
 
-const BG: u32 = 0x0b0e13;
-const TEXT: u32 = 0xe6eef8;
-const MUTED: u32 = 0x7a8799;
+const BG: u32 = 0x0b0f14;
+const TEXT: u32 = 0xe6edf5;
+const MUTED: u32 = 0x8a98ab;
+const BORDER: u32 = 0x243041;
+const CARD: u32 = 0x161d27;
 const DIM: u32 = 0x56637a;
-const ACCENT: u32 = 0x6fd3ff;
+const ACCENT: u32 = 0x63d2ff;
 const OK: u32 = 0x74e0a4;
-const ERR: u32 = 0xff7b72;
+const ERR: u32 = 0xff6b6b;
 const OLED_PIXEL: u32 = 0xb9ecff;
 
 const OLED_SCALE: f32 = 3.0;
@@ -697,9 +699,9 @@ impl SimView {
             .min_h(px(0.))
             .gap(px(10.))
             .p(px(22.))
-            .bg(rgb(0x0f141c))
+            .bg(rgb(0x121821))
             .border_1()
-            .border_color(rgb(0x1c2432))
+            .border_color(rgb(BORDER))
             .rounded(px(18.))
             .overflow_y_scrollbar()
             .id("console-scroll")
@@ -725,9 +727,9 @@ impl SimView {
             .gap(px(6.))
             .p(px(12.))
             .rounded(px(12.))
-            .bg(rgb(0x131923))
+            .bg(rgb(CARD))
             .border_1()
-            .border_color(rgb(0x222c3b))
+            .border_color(rgb(BORDER))
     }
 
     fn pill(&self, text: impl Into<SharedString>, fg: u32, bg: u32, border: u32) -> Div {
@@ -1079,9 +1081,9 @@ impl SimView {
             .items_center()
             .gap(px(6.))
             .rounded(px(8.))
-            .bg(rgb(0x151c27))
+            .bg(rgb(CARD))
             .border_1()
-            .border_color(rgb(0x232d3d))
+            .border_color(rgb(BORDER))
             .px(px(9.))
             .py(px(5.));
         if let Some(color) = dot {
@@ -1130,7 +1132,7 @@ impl SimView {
                 Some(if self.status.pin_set {
                     0x74e0a4
                 } else {
-                    0x8a6d3b
+                    0xc9954a
                 }),
             ))
             .child(self.chip("UV mode", uv, None))
@@ -1140,7 +1142,7 @@ impl SimView {
                 Some(if self.hid_backend.is_some() {
                     0x74e0a4
                 } else {
-                    0x8a6d3b
+                    0xc9954a
                 }),
             ))
             .child(self.chip(
@@ -1157,7 +1159,7 @@ impl SimView {
                 self.screen_state.summary(),
                 Some(match &self.screen_state {
                     ScreenState::Idle => 0x3d4757,
-                    _ => 0x6fd3ff,
+                    _ => 0x63d2ff,
                 }),
             ))
     }
@@ -1286,13 +1288,9 @@ impl SimView {
             .gap(px(10.))
             .p(px(14.))
             .rounded(px(12.))
-            .bg(rgb(0x131923))
+            .bg(rgb(CARD))
             .border_1()
-            .border_color(if waiting {
-                rgb(0x2a5d7a)
-            } else {
-                rgb(0x222c3b)
-            })
+            .border_color(if waiting { rgb(0x2a5d7a) } else { rgb(BORDER) })
             .child(
                 div()
                     .flex()
