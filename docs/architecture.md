@@ -1,14 +1,15 @@
 # Architecture
 
-LibrePass is split into three crates that live in one Cargo workspace:
+LibrePass is split into the crates below, all living in one Cargo workspace:
 
 | Crate | Type | Responsibility |
 |-------|------|----------------|
 | `crates/librepass-core` | library | vault, platform seam, device driver, WebAuthn simulation, transports |
-| `crates/librepass-cli` | binary `librepass` | command-line interface |
+| `crates/librepass-vault` | library | encrypted personal items vault (`.zkv` format, ported from zkv): passwords/notes/cards/TOTP, FTS5 search, password generator |
+| `crates/librepass-cli` | binary `librepass` | command-line interface (incl. `items …` subcommands) |
 | `crates/librepass-runtime` | library | generic authenticator runtime: device thread, commands/events, WebAuthn ceremonies, transports (`DevicePlatform` seam) |
 | `crates/librepass-sim` | library + binary `librepass-sim` | GPUI hardware-token simulator: virtual keypad + OLED + `SimPlatform` on top of the runtime |
-| `crates/librepass-desktop` | library + binary `librepass-desktop` | GPUI product GUI: passkey vault, approval/permission modals (`ProductPlatform`), tray |
+| `crates/librepass-desktop` | library + binary `librepass-desktop` | GPUI product GUI: passkey vault, items vault (保险箱) page, approval/permission modals (`ProductPlatform`), tray |
 
 The protocol layer (CTAPHID link, CTAP2 commands, CBOR, crypto, state
 serialization) is **not** duplicated here: it comes from `librekey-core` in the
@@ -48,8 +49,7 @@ host transports.
   - `ctap2(cmd, params)` / `get_info()` send CTAP2 commands over CTAPHID_CBOR.
   - `feed_packet` / `poll` / `drain` expose the packet level for long-running
     transports.
-  - `frame_message` (host framing), `translate_report` (wire ↔ core report
-    convention, see below).
+  - `frame_message` (standard CTAPHID host framing, see below).
 - **`webauthn`** — builds `clientDataJSON`, calls makeCredential/getAssertion
   through the device and returns browser-shaped results:
   `Registration::to_json_value()`, `Assertion::to_json_value()`,
@@ -97,7 +97,10 @@ offset  size  field
   `DEFAULT_ITERATIONS = 100_000`.
 * A fresh random salt (when encrypting) and nonce (every commit) are generated
   with the OS RNG.
-* Maximum snapshot size is `librekey_core::state::MAX_STATE_LEN` (4096 bytes).
+* Maximum snapshot size is `librekey_core::state::MAX_STATE_LEN` (3328 bytes
+  for the current LKS3 layout, which fits 8 resident credentials —
+  `librekey_core::state::MAX_CREDENTIALS`). `vault::CAPACITY` mirrors it, so
+  `FileStorage` accepts every snapshot the core can produce.
 
 Open semantics (`FileStorage::open(path, passphrase)`):
 
@@ -116,34 +119,68 @@ passphrase can never be mistaken for a fresh state that overwrites the vault.
 `vault_status(path)` reads only the header (no passphrase needed) and reports
 whether the vault exists, is encrypted, its work factor and sizes.
 
+## Items vault (`items.zkv`)
+
+Alongside `vault.dat` (passkey authenticator state) the desktop app and CLI manage
+a second, independent encrypted file for personal items — passwords, notes, cards,
+Wi-Fi, bank accounts, SSH keys, identities, email settings and TOTP secrets.
+It uses zkv's container format unchanged, so existing `.zkv` files open directly
+(see [design/vault-integration.md](design/vault-integration.md)):
+
+```
+offset  size  field
+0       4     magic "ZKV1"
+4       1     version = 1
+5       1     flags
+6       4     Argon2id m_cost (KiB, little-endian)
+10      4     Argon2id t_cost (little-endian)
+14      4     Argon2id p_cost (little-endian)
+18      16    salt
+34      24    XChaCha20-Poly1305 nonce
+58      ...   ciphertext of the whole SQLite database (with 16-byte Poly1305 tag)
+```
+
+* Key = Argon2id(passphrase, salt, m=64 MiB, t=3, p=4) — defaults configurable per
+  file via the header; AEAD = XChaCha20-Poly1305.
+* Plaintext is a SQLite database (schema `items` + `items_fts` FTS5 virtual table)
+  kept only in memory while unlocked; every mutation re-encrypts the whole blob
+  with a fresh nonce (nonce reuse would break XChaCha20-Poly1305) and replaces
+  the file atomically. Upstream zkv dumps the SQLite image into a mode-0600 temp
+  file before encrypting; this behaviour is kept as-is for now.
+* Secret and TOTP field values are excluded from the FTS index; stored items
+  JSON-shape matches zkv (`{template_id, title, fields:[{name, value, kind,
+  protected}], favorite, created_at, updated_at}`).
+* Default path: `items.zkv` next to `vault.dat` (`config::items_vault_path`);
+  desktop `--items-vault PATH`, CLI `librepass items --file PATH`.
+* The crate uses bundled SQLite (C source), so cross *checks* of crates that
+  depend on it need a target C compiler; `librepass-cli` exposes it as default
+  feature `items` and `just check-linux` checks with `--no-default-features`.
+
 ## CTAPHID report convention
 
-`librekey-core`'s `Router` and its `hid_cmd` constants use one internal
-convention for the type byte (byte 4 of a 64-byte report):
+`librekey-core`'s router, the CTAPHID spec and every wire transport speak the
+same standard 64-byte report layout (byte 4 is the type byte):
 
-* initialisation packet: bare command id (`INIT = 0x06`, `CBOR = 0x10`, `PING = 0x01`, `ERROR = 0x3F`);
-* continuation packet: `0x80 | seq`.
+* initialisation packet: `0x80 | cmd` (`INIT = 0x86`, `CBOR = 0x90`,
+  `PING = 0x81`, `ERROR = 0xBF`), 16-bit big-endian length in bytes 5..7, up to
+  57 payload bytes in bytes 7..64;
+* continuation packet: bare 7-bit sequence number (`0x00..=0x7f`), up to 59
+  payload bytes in bytes 5..64.
 
-Standard CTAPHID on the wire (browsers, `libfido2`, OS HID stacks, USB
-captures) is the opposite:
-
-* initialisation packet: `0x80 | cmd` (`INIT = 0x86`, `CBOR = 0x90`, `PING = 0x81`, `ERROR = 0xBF`);
-* continuation packet: bare sequence number (`0x00..=0x7f`).
-
-The two are related by flipping bit 7 of byte 4, and `translate_report()`
-applies that flip on every report crossing the boundary. The in-process
-`Device::transact` path and `frame_message` work in the core convention;
-`transport::tcp` and `transport::hid` speak standard CTAPHID to the outside
-world so that the TCP bridge and virtual HID device are byte-compatible with
-real host stacks.
+`device::frame_message` emits this standard format directly and
+`Device::transact` parses it directly, so `transport::tcp`, `transport::hid`
+and the in-process API are byte-identical to what browsers / `libfido2` /
+USB captures use — no report translation layer is needed. `CTAPHID_INIT`
+carries exactly the 8-byte nonce (no broadcast CID appended).
 
 ## Virtual FIDO HID transport
 
 `transport::hid` opens the platform backend (`VirtualHid` trait:
-`recv_output(timeout)` / `send_input(report)` / `backend_name()`), and every
-report crossing the boundary is passed through `translate_report` so hosts see
-standard CTAPHID. On Linux the backend is `/dev/uhid` (`hid_linux.rs`); its
-event codec lives in `uhid_wire.rs` and is unit-tested on every host.
+`recv_output(timeout)` / `send_input(report)` / `backend_name()`); reports are
+standard CTAPHID in both directions and are fed straight into
+`Device::feed_packet` / `Device::poll`. On Linux the backend is `/dev/uhid`
+(`hid_linux.rs`); its event codec lives in `uhid_wire.rs` and is unit-tested on
+every host.
 
 There are two service loops:
 
@@ -164,8 +201,8 @@ direction**, identical to what a USB interrupt pipe would carry.
 * Each connection runs `handle_connection` on its own thread; all connections
   share one `Arc<Mutex<Device>>` (CTAPHID supports up to four channels on the
   USB link).
-* For every received 64-byte report: translate → `feed_packet` → write all
-  reports from `poll()`. While the authenticator waits for user presence the
+* For every received 64-byte report: `feed_packet` → write all reports from
+  `poll()`. While the authenticator waits for user presence the
   loop keeps ticking (every 2 ms) so keepalives and the final response are
   forwarded as soon as the user confirms, cancels or the operation times out.
 

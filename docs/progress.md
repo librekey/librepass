@@ -137,3 +137,55 @@
 见 [roadmap.md](roadmap.md#limitations)。当前重点：GUI 口令仍通过环境变量/参数提供
 （解锁页在 M3）；clientPIN 主机侧协议未实现（可用 onboard PIN 或触摸确认）；
 Windows 无虚拟 HID；macOS 虚拟 HID 需 Apple entitlement；托盘与弹窗交互需桌面手动验收。
+## M2.2 条目保险箱：整合 zkv（2026-12-17）
+
+- **新 crate `crates/librepass-vault`**（zkv 0.3.1 存储核心移植，MIT）：
+  `crypto`（Argon2id 64 MiB/t=3/p=4 + XChaCha20-Poly1305）、`vault`（`ZKV1` 头部
+  58 字节、创建/解锁/保存/改口令）、`db`（内存 SQLite + FTS5 + 旧 schema 迁移）、
+  `model`（`Item`/`Field`/`FieldKind` + 8 个内置模板）、`store`/`search`、`totp`
+  （RFC 6238）、`clipboard`（20 s 自动清空）、`password`（CSPRNG 生成）、
+  `otpauth`（`otpauth://` 解析）、`session::Vault`（解锁一次复用密钥、条目 CRUD
+  自动落盘、`export_json`/`import_json`、`change_passphrase`）。TUI/agent 未移植。
+- **`.zkv` 格式双向兼容**：`tests/fixtures/zkv-0.3.1-vault.zkv`（上游 zkv 0.3.1 CLI
+  生成：password+otpauth / note / card）可被直接打开；`ZKV_BIN=<zkv 路径>` 时
+  `upstream_zkv_reads_our_vault` 让上游 `zkv ls --json` 读取 LibrePass 写出的库（已验证通过）。
+- **桌面端 `librepass-desktop`**：侧边栏新增「保险箱」页（`src/ui/vault_page/` 模块目录）：
+  与通行密钥共用主口令的解锁/创建卡片；模板筛选 chips + FTS 搜索；条目列表与详情
+  （Secret 掩码/显示/复制、20 s 剪贴板清空、实时 TOTP 与倒计时、收藏、删除确认）；
+  模板选择弹窗（8 个模板）；单行编辑器（Tab 切换、Enter 保存、Esc 取消、自动生成
+  20 位密码、otpauth 链接归一化为 Base32、非法 TOTP 拒绝保存）。新增
+  `--items-vault PATH`（默认 `vault.dat` 同目录 `items.zkv`），设置页展示两个路径。
+- **CLI `librepass items …`**（`librepass-cli` 默认特性 `items`，`--no-default-features`
+  可关闭以保留无 C 工具链的交叉检查）：`init/ls/get/otp/add/rm/export/import/gen`。
+- **配置**：`librepass-core::config::items_vault_path` / `ITEMS_VAULT_FILE_NAME`。
+- **文档**：新增 `docs/design/vault-integration.md`；同步 README、architecture
+  （新增 items.zkv 头部格式与构建约束）、roadmap。
+- **测试**：`librepass-vault` 72 单测 + 6 集成测试（上游夹具、搜索/错误口令、落盘往返、
+  删除/收藏/导入导出/改口令、otpauth、上游互读）；`librepass-desktop` 新增 3 个
+  保险箱页逻辑测试（页面单测共 12，产品流程 2 通过）；`librepass-cli` 新增
+  `tests/items_cli.rs` 2 个端到端测试；`just fmt`、`cargo clippy -p librepass-vault
+  --all-targets -- -D warnings` 通过；`just check-cross` 通过（CLI 用 `--no-default-features`，
+  sim 单独检查；desktop Windows 检查需要目标 C 工具链，见 known limitations）。
+- **后续适配（同日）**：sibling `../librekey` 提交 `925a5de`（CTAP 2.1 全覆盖 + 标准
+  CTAPHID 帧）后，原有 5 个 `webauthn` 失败已全部修复，见下方适配条目。
+
+## M2.2 适配 librekey `925a5de` + vault_page 拆分（2026-12-17）
+
+- **librekey 适配**（`925a5de`：CTAP 2.1 + 标准 CTAPHID 帧）：
+  - `librepass-core/src/device.rs`：`frame_message` 直接输出标准帧（初始包 `0x80|cmd`，
+    续包 7-bit seq）；`transact` 按 bit7 判断初始包；`Device::init` 载荷收紧为 8 字节
+    nonce；删除 `translate_report` 位翻转层；`transport/tcp.rs`、`transport/hid/mod.rs`
+    同步去掉该调用。
+  - `librepass-core/tests/webauthn.rs`：attestation `fmt` 改为 `packed`；剩余 resident
+    凭据数量改用 `librekey_core::state::MAX_CREDENTIALS`（8，`MAX_STATE_LEN` 3328）；
+    getInfo `versions` 首项 `FIDO_2_1`；`login_all` 按全局签名计数器语义断言增量
+    （第二轮每条凭据 `delta = after.len()`）。
+  - `crates/librepass-sim/tests/sim_flow.rs`：帧不再翻转位、INIT 载荷为 8 字节 nonce、
+    `fmt == "packed"`；凭据状态断言改为复用登录日志等待期间已收到的状态快照
+    （全局计数器下断言前后状态相同，`publish_status` 不再重复发事件）。
+  - 文档：README / architecture 同步 CTAP 2.1、标准 CTAPHID 帧、`LKS3`、8 凭据、
+    packed self-attestation 与全局签名计数器。
+- **`vault_page` 重构**：`librepass-desktop/src/ui/vault_page.rs`（约 2120 行）拆分为
+  `ui/vault_page/{mod,labels,tests}.rs` + `render/{mod,detail,modals,editor}.rs`，
+  按“状态/按键逻辑、标签与筛选、渲染子视图”分层，不改变行为。
+- **测试**：`cargo test --workspace` 全通过；`just fmt` 已执行。

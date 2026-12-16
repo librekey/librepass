@@ -109,13 +109,13 @@ impl<P: Platform> Device<P> {
     }
 
     /// Run CTAPHID_INIT on the broadcast channel and remember the assigned CID.
+    ///
+    /// The CTAPHID_INIT payload is exactly the 8-byte nonce (no broadcast CID,
+    /// per the CTAPHID spec and `librekey-core`'s router).
     pub fn init(&mut self) -> Result<u32, DeviceError> {
         self.nonce_counter += 1;
         let nonce = self.nonce_counter.to_be_bytes();
-        let mut payload = Vec::with_capacity(12);
-        payload.extend_from_slice(&nonce);
-        payload.extend_from_slice(&BROADCAST_CID.to_be_bytes());
-        let resp = self.transact(BROADCAST_CID, hid_cmd::INIT, &payload)?;
+        let resp = self.transact(BROADCAST_CID, hid_cmd::INIT, &nonce)?;
         if resp.len() < 17 || resp[..8] != nonce {
             return Err(DeviceError::Protocol(
                 "malformed CTAPHID_INIT response".into(),
@@ -149,8 +149,8 @@ impl<P: Platform> Device<P> {
                 if pcid != cid && cid != BROADCAST_CID {
                     continue;
                 }
-                if out[4] & 0x80 == 0 {
-                    let pcmd = out[4];
+                if out[4] & 0x80 != 0 {
+                    let pcmd = out[4] & 0x7f;
                     let bcnt = u16::from_be_bytes([out[5], out[6]]) as usize;
                     if pcmd == hid_cmd::KEEPALIVE {
                         if bcnt >= 1 {
@@ -255,40 +255,21 @@ impl<P: Platform> Device<P> {
     }
 }
 
-/// Translate a 64-byte CTAPHID report between the standard host wire format
-/// and `librekey-core`'s internal report convention.
+/// Split a CTAPHID message into 64-byte HID reports in standard wire format.
 ///
-/// The two differ only in bit 7 of byte 4 (the "type bit"):
+/// * Initialisation packet: `0x80 | cmd` in byte 4, 16-bit big-endian length
+///   in bytes 5..7, up to 57 payload bytes in bytes 7..64.
+/// * Continuation packets: bare 7-bit sequence number (`0x00..=0x7f`) in
+///   byte 4, up to 59 payload bytes in bytes 5..64.
 ///
-/// * Standard CTAPHID — what browsers, `libfido2`, the OS HID stack and the
-///   LibrePass TCP bridge speak: initialisation packets carry `0x80 | cmd`
-///   (`INIT = 0x86`, `CBOR = 0x90`, `PING = 0x81`, `ERROR = 0xBF`) and
-///   continuation packets carry the bare sequence number (`0x00..=0x7f`).
-/// * `librekey-core`'s router (and its `hid_cmd` constants): initialisation
-///   packets carry the bare command id (`INIT = 0x06`, `CBOR = 0x10`,
-///   `PING = 0x01`, `ERROR = 0x3F`) and continuation packets carry
-///   `0x80 | seq`.
-///
-/// Flipping bit 7 converts in either direction (the mapping is an
-/// involution), and it is unambiguous because core command ids and host
-/// sequence numbers both live in `0x00..=0x7f`.
-///
-/// Transports that receive/send raw OS or socket reports call this on every
-/// report; [`Device::transact`] and [`frame_message`] work in the core
-/// convention directly.
-pub fn translate_report(report: &mut [u8; HID_PACKET_SIZE]) {
-    report[4] ^= 0x80;
-}
-
-/// Split a CTAPHID message into 64-byte HID reports.
-///
-/// The output uses the `librekey-core` report convention (see
-/// [`translate_report`]); flip bit 7 of byte 4 to get standard wire reports.
+/// This matches the CTAPHID spec, browsers/libfido2 and `librekey-core`'s
+/// router, so the output can be fed to [`Device::feed_packet`] and written to
+/// TCP/HID transports without translation.
 pub fn frame_message(cid: u32, cmd: u8, payload: &[u8]) -> Vec<[u8; HID_PACKET_SIZE]> {
     let mut packets = Vec::new();
     let mut first = [0u8; HID_PACKET_SIZE];
     first[..4].copy_from_slice(&cid.to_be_bytes());
-    first[4] = cmd;
+    first[4] = 0x80 | (cmd & 0x7f);
     first[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
     let first_len = payload.len().min(57);
     first[7..7 + first_len].copy_from_slice(&payload[..first_len]);
@@ -299,7 +280,7 @@ pub fn frame_message(cid: u32, cmd: u8, payload: &[u8]) -> Vec<[u8; HID_PACKET_S
     while offset < payload.len() {
         let mut packet = [0u8; HID_PACKET_SIZE];
         packet[..4].copy_from_slice(&cid.to_be_bytes());
-        packet[4] = 0x80 | (seq & 0x7f);
+        packet[4] = seq & 0x7f;
         let n = (payload.len() - offset).min(59);
         packet[5..5 + n].copy_from_slice(&payload[offset..offset + n]);
         packets.push(packet);

@@ -25,6 +25,9 @@ use librepass_runtime::{CredentialRow, LogLevel, Runtime, RuntimeEvent, RuntimeS
 use crate::platform::ProductPlatform;
 use crate::tray::{self, TrayCommand};
 
+mod vault_page;
+use vault_page::VaultPage;
+
 // ---- palette (design tokens from docs/design/product-gui.md) -----------------
 
 const BG: u32 = 0x0b0f14;
@@ -128,6 +131,7 @@ pub fn touch_request_text(request: &str) -> (&'static str, String) {
 pub enum Page {
     Overview,
     Passkeys,
+    Vault,
     Activity,
     Security,
     Settings,
@@ -138,6 +142,7 @@ impl Page {
         match self {
             Page::Overview => "概览",
             Page::Passkeys => "通行密钥",
+            Page::Vault => "保险箱",
             Page::Activity => "活动记录",
             Page::Security => "安全",
             Page::Settings => "设置",
@@ -162,6 +167,7 @@ pub struct AppView {
     hid_backend: Option<&'static str>,
     tcp_addr: Option<String>,
     page: Page,
+    vault: VaultPage,
     status: RuntimeStatus,
     selected: Option<Vec<u8>>,
     search: String,
@@ -184,11 +190,14 @@ impl AppView {
     pub fn new(
         runtime: Runtime<ProductPlatform>,
         signal: Arc<PresenceSignal>,
+        items_vault_path: std::path::PathBuf,
+        passphrase: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
         let hid_backend = runtime.hid_backend();
         let tcp_addr = runtime.tcp_addr().map(str::to_owned);
+        let vault = VaultPage::new(items_vault_path, passphrase.as_deref());
         let mut view = Self {
             runtime,
             signal,
@@ -200,6 +209,7 @@ impl AppView {
             hid_backend,
             tcp_addr,
             page: Page::Passkeys,
+            vault,
             status: RuntimeStatus::default(),
             selected: None,
             search: String::new(),
@@ -449,6 +459,10 @@ impl AppView {
             }
             return;
         }
+        if self.page == Page::Vault {
+            self.vault.handle_key(ev, cx);
+            return;
+        }
         if self.search_focus {
             if ks.key == "escape" || ks.key == "enter" {
                 self.search_focus = false;
@@ -627,6 +641,7 @@ impl AppView {
                     .gap(px(4.))
                     .child(self.nav_item(Page::Overview, cx))
                     .child(self.nav_item(Page::Passkeys, cx))
+                    .child(self.nav_item(Page::Vault, cx))
                     .child(self.nav_item(Page::Activity, cx))
                     .child(self.nav_item(Page::Security, cx))
                     .child(self.nav_item(Page::Settings, cx)),
@@ -637,7 +652,11 @@ impl AppView {
                     .py(px(10.))
                     .text_xs()
                     .text_color(rgb(DIM))
-                    .child(format!("{} 个通行密钥", self.status.cred_count)),
+                    .child(format!(
+                        "{} 个通行密钥 · {} 条保险箱",
+                        self.status.cred_count,
+                        self.vault.item_count()
+                    )),
             )
     }
 
@@ -1331,7 +1350,8 @@ impl AppView {
 
     fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let data = vec![
-            format!("保险库文件：{}", self.runtime.vault_path().display()),
+            format!("通行密钥保险库：{}", self.runtime.vault_path().display()),
+            format!("条目保险箱：{}", self.vault.path().display()),
             format!("版本：{}", env!("CARGO_PKG_VERSION")),
             "关闭窗口时最小化到系统托盘，后台继续提供安全密钥服务".to_string(),
         ];
@@ -1731,6 +1751,7 @@ impl AppView {
         match self.page {
             Page::Overview => self.render_overview_page(cx).into_any_element(),
             Page::Passkeys => self.render_passkeys_page(cx).into_any_element(),
+            Page::Vault => self.vault.render_page(cx).into_any_element(),
             Page::Activity => self.render_activity_page().into_any_element(),
             Page::Security => self.render_security_page(cx).into_any_element(),
             Page::Settings => self.render_settings_page(cx).into_any_element(),
@@ -1774,6 +1795,10 @@ impl Render for AppView {
             root = root.child(self.render_touch_prompt(cx));
         } else if let Some(target) = self.delete_target.clone() {
             root = root.child(self.render_delete_confirm(&target, cx));
+        } else if self.page == Page::Vault
+            && let Some(modal) = self.vault.render_modal(cx)
+        {
+            root = root.child(modal);
         }
         if let Some(toast) = self.render_toast() {
             root = root.child(toast);
@@ -1792,6 +1817,9 @@ pub fn spawn_ui_pump(cx: &mut Context<AppView>) {
             let alive = this
                 .update(cx, |view, cx| {
                     let mut dirty = view.ingest();
+                    if view.vault.tick() {
+                        dirty = true;
+                    }
                     let prompt = view.has_prompt();
                     if prompt != view.prompt_active {
                         view.prompt_active = prompt;

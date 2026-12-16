@@ -42,10 +42,10 @@ fn register_login_verify_roundtrip() {
     let (_dir, mut device) = demo_device();
     let registration = reg(&mut device, "example.com", "alice-1");
 
-    // Attestation object structure.
+    // Attestation object structure (librekey emits packed self-attestation).
     let parsed = parse_attestation_object(&registration.attestation_object).unwrap();
-    assert_eq!(parsed.fmt, "none");
-    assert_eq!(registration.fmt, "none");
+    assert_eq!(parsed.fmt, "packed");
+    assert_eq!(registration.fmt, "packed");
     assert_eq!(parsed.credential_id.len(), 32);
     assert_eq!(parsed.credential_id, registration.credential_id);
     assert_eq!(parsed.sign_count, 0);
@@ -372,9 +372,11 @@ fn interactive_presence_can_approve_and_cancel() {
 
 #[test]
 fn resident_credential_store_is_bounded() {
+    use librekey_core::state::MAX_CREDENTIALS;
+
     let (_dir, mut device) = demo_device();
     let mut ids = Vec::new();
-    for i in 0..16 {
+    for i in 0..MAX_CREDENTIALS {
         let r = register(
             &mut device,
             &RegistrationOptions::new("example.com", format!("user-{i}")),
@@ -400,6 +402,7 @@ fn get_info_reports_expected_capabilities() {
     let raw = device.get_info().expect("getInfo");
     let info = DeviceInfo::parse(&raw).expect("parse getInfo");
     assert!(info.versions.iter().any(|v| v == "FIDO_2_0"));
+    assert!(info.versions.iter().any(|v| v == "FIDO_2_1"));
     assert!(info.extensions.iter().any(|e| e == "credProtect"));
     assert_eq!(info.aaguid_ascii().as_deref(), Some("librekey passkey"));
     assert_eq!(info.options.get("rk"), Some(&true));
@@ -408,11 +411,14 @@ fn get_info_reports_expected_capabilities() {
     assert_eq!(info.max_msg_size, 1024);
     assert!(info.pin_uv_auth_protocols.contains(&1) || info.pin_uv_auth_protocols.contains(&2));
     assert!(info.algorithms.iter().any(|a| a.contains("ES256")));
-    assert_eq!(info.remaining_discoverable_credentials, 16);
+    assert_eq!(
+        info.remaining_discoverable_credentials,
+        librekey_core::state::MAX_CREDENTIALS as u64
+    );
 
     // The JSON serialization of DeviceInfo is stable and parseable.
     let json = serde_json::to_value(&info).unwrap();
-    assert_eq!(json["versions"][0], "FIDO_2_0");
+    assert_eq!(json["versions"][0], "FIDO_2_1");
 }
 // ---------------------------------------------------------------------------
 // RP policy verification & multi-credential assertions
@@ -529,7 +535,7 @@ fn registration_verification_checks_rp_policy() {
             .challenge(&challenge),
     )
     .expect("registration satisfies RP policy");
-    assert_eq!(ok.fmt, "none");
+    assert_eq!(ok.fmt, "packed");
     assert_eq!(ok.credential_id, b64url_encode(&registration.credential_id));
     assert_eq!(
         ok.public_key_cose,
@@ -614,7 +620,9 @@ fn login_all_returns_every_discoverable_credential() {
         .expect("each assertion verifies with its own credential key");
     }
 
-    // A second login_all advances every matching credential's counter by one.
+    // Discoverable assertions share the authenticator's global signature counter
+    // (CTAP 2.1), so a second login_all advances each matching credential by the
+    // number of assertions returned (one per credential).
     let counters = |list: &[librepass_core::webauthn::Assertion]| -> Vec<(Vec<u8>, u32)> {
         let mut v: Vec<(Vec<u8>, u32)> = list
             .iter()
@@ -627,12 +635,13 @@ fn login_all_returns_every_discoverable_credential() {
     let again = login_all(&mut device, &AssertionOptions::new("example.com")).expect("login_all");
     let after = counters(&again);
     assert_eq!(before.len(), after.len());
+    let delta = after.len() as u32;
     for ((id_a, n_a), (id_b, n_b)) in before.iter().zip(after.iter()) {
         assert_eq!(id_a, id_b);
         assert_eq!(
             *n_b,
-            *n_a + 1,
-            "counter for credential {} advanced",
+            *n_a + delta,
+            "global counter for credential {} advanced by one per assertion",
             hex::encode(&id_a[..4])
         );
     }

@@ -339,10 +339,8 @@ fn tcp_bridge_answers_ctaphid_init_and_get_info() {
 
     // Standard CTAPHID wire format: INIT = 0x86 on the broadcast channel.
     let nonce = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    let mut payload = nonce.to_vec();
-    payload.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
-    for mut pkt in librepass_core::device::frame_message(0xFFFF_FFFF, 0x06, &payload) {
-        pkt[4] ^= 0x80;
+    // CTAPHID_INIT payload is exactly the 8-byte nonce.
+    for pkt in librepass_core::device::frame_message(0xFFFF_FFFF, 0x06, &nonce) {
         stream.write_all(&pkt).unwrap();
     }
     let mut rep = [0u8; 64];
@@ -386,7 +384,7 @@ fn ceremony_results_verify_and_passkeys_can_be_removed() {
     assert_eq!(reg.rp_id, "example.com");
     assert_eq!(reg.user_name, "alice");
     assert_eq!(reg.credential_id.len(), 32);
-    assert_eq!(reg.fmt, "none");
+    assert_eq!(reg.fmt, "packed");
     assert_eq!(reg.flags & 0x01, 0x01, "UP flag set");
     assert_eq!(reg.flags & 0x04, 0x04, "UV flag set (PIN was entered)");
     assert_eq!(reg.flags & 0x40, 0x40, "AT flag set");
@@ -421,7 +419,7 @@ fn ceremony_results_verify_and_passkeys_can_be_removed() {
         sim.state()
     );
     sim.tap(Key::KHash);
-    let (level, text, _) =
+    let (level, text, pending_status) =
         wait_log(&sim, Duration::from_secs(5), "Signed in to example.com").expect("login log");
     assert_eq!(level, LogLevel::Ok, "unexpected log: {text}");
     assert!(
@@ -457,14 +455,21 @@ fn ceremony_results_verify_and_passkeys_can_be_removed() {
     );
 
     // --- status carries the passkey list (RP ID resolved in this session) ----
-    let status = loop {
-        match sim.recv_event_timeout(Duration::from_secs(2)) {
-            Some(SimEvent::Status(st)) if st.cred_count == 1 && !st.credentials.is_empty() => {
-                break st;
+    // The status snapshot emitted after registration may already have been
+    // consumed while waiting for the login log; reuse it when present and fall
+    // back to a freshly published snapshot otherwise.
+    let status = match pending_status.filter(|st| st.cred_count == 1 && !st.credentials.is_empty())
+    {
+        Some(st) => st,
+        None => loop {
+            match sim.recv_event_timeout(Duration::from_secs(2)) {
+                Some(SimEvent::Status(st)) if st.cred_count == 1 && !st.credentials.is_empty() => {
+                    break st;
+                }
+                Some(_) => continue,
+                None => panic!("no status with credentials"),
             }
-            Some(_) => continue,
-            None => panic!("no status with credentials"),
-        }
+        },
     };
     assert_eq!(status.credentials.len(), 1);
     assert_eq!(status.credentials[0].rp_id, "example.com");

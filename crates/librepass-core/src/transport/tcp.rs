@@ -20,7 +20,7 @@ use std::time::Duration;
 use librekey_core::HID_PACKET_SIZE;
 use librekey_core::platform::Platform;
 
-use crate::device::{Device, translate_report};
+use crate::device::Device;
 use crate::error::Error;
 
 /// Bind a CTAPHID-over-TCP listener on `addr`.
@@ -79,8 +79,7 @@ fn handle_connection<P: Platform + Send + 'static>(
                     continue;
                 }
                 filled = 0;
-                let mut report = buf;
-                translate_report(&mut report);
+                let report = buf;
 
                 let mut dev = match device.lock() {
                     Ok(guard) => guard,
@@ -114,8 +113,7 @@ fn handle_connection<P: Platform + Send + 'static>(
 }
 
 fn write_reports(stream: &mut TcpStream, reports: Vec<[u8; HID_PACKET_SIZE]>) -> bool {
-    for mut report in reports {
-        translate_report(&mut report);
+    for report in reports {
         if stream.write_all(&report).is_err() {
             return false;
         }

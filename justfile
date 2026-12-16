@@ -104,19 +104,23 @@ check:
 check-cross: check-linux check-sim-windows
 
 # core + cli 对三个目标的类型检查（无需交叉链接器）
+# 注意：librepass-vault（items 子命令与桌面保险箱）使用 bundled SQLite，需要目标平台的 C 编译器；
+# 这里用 --no-default-features 跳过 items 特性以继续跨平台检查核心/通行密钥 CLI。
 check-linux:
-    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-unknown-linux-gnu
-    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-msvc
-    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-gnu
+    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-unknown-linux-gnu --no-default-features
+    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-msvc --no-default-features
+    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-gnu --no-default-features
 
-# 模拟器与产品 GUI 对 windows-msvc 的类型检查；macOS 上 GPUI 需要 llvm-rc（Homebrew llvm 提供）
+# 模拟器对 windows-msvc 的类型检查；macOS 上 GPUI 需要 llvm-rc（Homebrew llvm 提供）。
+# 产品 GUI 现已依赖 librepass-vault（bundled SQLite），跨平台检查还需要目标 Windows C 工具链，
+# 因此在具备该工具链的环境中单独运行 `cargo check -p librepass-desktop --target x86_64-pc-windows-msvc`。
 check-sim-windows:
     #!/usr/bin/env bash
     set -euo pipefail
     if ! command -v llvm-rc >/dev/null 2>&1 && [ -d /opt/homebrew/opt/llvm/bin ]; then
         export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
     fi
-    cargo check -p librepass-sim -p librepass-desktop --all-targets --target x86_64-pc-windows-msvc
+    cargo check -p librepass-sim --all-targets --target x86_64-pc-windows-msvc
 
 # 只格式化本次改动/新增的 .rs 文件。
 # 不要用 cargo fmt --all：仓库整体没按 rustfmt 排版，而且它会顺着 path 依赖把 ../librekey 一起格式化。
@@ -153,6 +157,10 @@ test-core *args:
 # 只跑产品 GUI 测试（纯函数单测 + 产品平台提示流程）；可透传参数
 test-desktop *args:
     cargo test -p librepass-desktop "$@"
+
+# 只跑条目保险箱 crate 测试（.zkv 兼容性夹具 + 存储/TOTP/口令生成）
+test-vault *args:
+    cargo test -p librepass-vault "$@"
 
 # ── 清理 ────────────────────────────────────────────────
 

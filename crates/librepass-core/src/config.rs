@@ -6,8 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// Name of the vault file inside the data directory.
+/// Name of the passkey vault file inside the data directory.
 pub const VAULT_FILE_NAME: &str = "vault.dat";
+
+/// Name of the personal items vault file (`.zkv` format) inside the data directory.
+pub const ITEMS_VAULT_FILE_NAME: &str = "items.zkv";
 
 /// Default per-user data directory for LibrePass.
 pub fn default_data_dir() -> PathBuf {
@@ -57,6 +60,11 @@ pub fn default_data_dir() -> PathBuf {
 /// Path of the vault file inside `data_dir`.
 pub fn vault_path(data_dir: &Path) -> PathBuf {
     data_dir.join(VAULT_FILE_NAME)
+}
+
+/// Path of the personal items vault (`.zkv`) inside `data_dir`.
+pub fn items_vault_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ITEMS_VAULT_FILE_NAME)
 }
 
 /// Human-readable OS name used in diagnostics.

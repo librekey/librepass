@@ -10,13 +10,19 @@ use std::time::Duration;
 
 use librekey_core::authenticator::hid_cmd;
 use librekey_core::cbor::Writer;
-use librepass_core::device::{frame_message, Device};
+use librepass_core::device::{Device, frame_message};
 use librepass_core::info::DeviceInfo;
 use librepass_core::platform::PresenceMode;
 use librepass_core::transport::tcp;
-use librepass_core::webauthn::{login, verify_assertion, AssertionOptions};
+use librepass_core::webauthn::{AssertionOptions, login, verify_assertion};
 
-fn spawn_server(device: Device) -> (std::net::SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+fn spawn_server(
+    device: Device,
+) -> (
+    std::net::SocketAddr,
+    Arc<AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
     let device = Arc::new(Mutex::new(device));
     let listener = tcp::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -26,11 +32,10 @@ fn spawn_server(device: Device) -> (std::net::SocketAddr, Arc<AtomicBool>, std::
     (addr, shutdown, handle)
 }
 
-/// Send a message in standard CTAPHID wire format (initial packet carries
-/// `0x80 | cmd`, continuation packets carry the bare sequence number).
+/// Send a message in standard CTAPHID wire format (`frame_message` already
+/// emits standard frames: initial packet `0x80 | cmd`, continuation bare seq).
 fn send_message(stream: &mut TcpStream, cid: u32, cmd: u8, payload: &[u8]) {
-    for mut pkt in frame_message(cid, cmd, payload) {
-        pkt[4] ^= 0x80;
+    for pkt in frame_message(cid, cmd, payload) {
         stream.write_all(&pkt).unwrap();
     }
 }
@@ -67,9 +72,8 @@ fn recv_message(stream: &mut TcpStream) -> (u8, Vec<u8>) {
 
 fn ctaphid_init(stream: &mut TcpStream) -> u32 {
     let nonce = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    let mut payload = nonce.to_vec();
-    payload.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
-    send_message(stream, 0xFFFF_FFFF, hid_cmd::INIT, &payload);
+    // CTAPHID_INIT payload is exactly the 8-byte nonce.
+    send_message(stream, 0xFFFF_FFFF, hid_cmd::INIT, &nonce);
     let (cmd, data) = recv_message(stream);
     assert_eq!(cmd, 0x86);
     assert_eq!(&data[..8], &nonce);
@@ -85,7 +89,9 @@ fn tcp_init_ping_getinfo_and_errors() {
     let (addr, shutdown, handle) = spawn_server(device);
 
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let cid = ctaphid_init(&mut stream);
     assert_ne!(cid, 0xFFFF_FFFF);
     assert_ne!(cid, 0);
@@ -108,7 +114,10 @@ fn tcp_init_ping_getinfo_and_errors() {
     // Unknown CTAP2 command returns an error status byte.
     send_message(&mut stream, cid, hid_cmd::CBOR, &[0x99, 0xa0]);
     let (cmd, data) = recv_message(&mut stream);
-    assert!(cmd == 0x90 || cmd == 0xBF, "unexpected reply cmd 0x{cmd:02x}");
+    assert!(
+        cmd == 0x90 || cmd == 0xBF,
+        "unexpected reply cmd 0x{cmd:02x}"
+    );
     assert_ne!(data[0], 0x00, "unknown command must not succeed");
 
     // A message on an unknown channel yields CTAPHID ERROR INVALID_CHANNEL.
@@ -119,7 +128,9 @@ fn tcp_init_ping_getinfo_and_errors() {
 
     // A second connection gets its own channel on the same authenticator.
     let mut stream2 = TcpStream::connect(addr).unwrap();
-    stream2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream2
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let cid2 = ctaphid_init(&mut stream2);
     send_message(&mut stream2, cid2, hid_cmd::CBOR, &[0x04, 0xa0]);
     let (cmd, data) = recv_message(&mut stream2);
@@ -183,7 +194,11 @@ fn tcp_interactive_make_credential_with_presence_prompt() {
     let approver = std::thread::spawn(move || {
         for _ in 0..3000 {
             if signal.is_waiting() {
-                assert!(signal.request_text().contains("example.com"), "{}", signal.request_text());
+                assert!(
+                    signal.request_text().contains("example.com"),
+                    "{}",
+                    signal.request_text()
+                );
                 signal.approve();
                 return;
             }
@@ -193,7 +208,9 @@ fn tcp_interactive_make_credential_with_presence_prompt() {
     });
 
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let cid = ctaphid_init(&mut stream);
 
     let client_data = br#"{"type":"webauthn.create","challenge":"test","origin":"https://example.com","crossOrigin":false}"#;
@@ -203,7 +220,11 @@ fn tcp_interactive_make_credential_with_presence_prompt() {
     payload.extend_from_slice(&params);
     send_message(&mut stream, cid, hid_cmd::CBOR, &payload);
     let (cmd, data) = recv_message(&mut stream);
-    assert_eq!(cmd, 0x90, "expected CTAPHID_CBOR reply (got CTAPHID cmd 0x{cmd:02x}, code 0x{:02x})", data[0]);
+    assert_eq!(
+        cmd, 0x90,
+        "expected CTAPHID_CBOR reply (got CTAPHID cmd 0x{cmd:02x}, code 0x{:02x})",
+        data[0]
+    );
     assert_eq!(data[0], 0x00, "CTAP2_OK");
     approver.join().unwrap();
 
@@ -212,7 +233,8 @@ fn tcp_interactive_make_credential_with_presence_prompt() {
 
     // The credential created over TCP was persisted to the vault: parse the
     // attestation object and use the credential from a fresh device.
-    let parsed = librepass_core::webauthn::parse_attestation_object(&data[1..]).expect("attestation object");
+    let parsed =
+        librepass_core::webauthn::parse_attestation_object(&data[1..]).expect("attestation object");
     assert_eq!(parsed.credential_id.len(), 32);
 
     let mut device = Device::open(&path, Some("pw"), PresenceMode::Auto).unwrap();
@@ -249,7 +271,9 @@ fn tcp_interactive_cancel_aborts_operation() {
     });
 
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let cid = ctaphid_init(&mut stream);
     let hash = librekey_core::crypto::sha256(b"client-data");
     let params = make_credential_params("example.com", b"alice-1", &hash);
@@ -260,8 +284,15 @@ fn tcp_interactive_cancel_aborts_operation() {
     canceller.join().unwrap();
 
     // Cancellation is reported as a non-zero CTAP2 status (KEEPALIVE_CANCEL).
-    assert!(cmd == 0x90 || cmd == 0xBF, "unexpected reply cmd 0x{cmd:02x}");
-    assert_eq!(data[0], 0x2D, "CTAP2_ERR_KEEPALIVE_CANCEL (got cmd 0x{cmd:02x}, code 0x{:02x})", data[0]);
+    assert!(
+        cmd == 0x90 || cmd == 0xBF,
+        "unexpected reply cmd 0x{cmd:02x}"
+    );
+    assert_eq!(
+        data[0], 0x2D,
+        "CTAP2_ERR_KEEPALIVE_CANCEL (got cmd 0x{cmd:02x}, code 0x{:02x})",
+        data[0]
+    );
 
     shutdown.store(true, Ordering::Relaxed);
     handle.join().unwrap();

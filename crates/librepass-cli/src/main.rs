@@ -116,6 +116,90 @@ enum Command {
     Run(RunArgs),
     /// Check the environment: data dir, vault and virtual HID availability
     Doctor,
+    /// Manage the encrypted personal items vault (passwords / notes / cards /
+    /// TOTP, `.zkv` format shared with the desktop app's 保险箱 page)
+    #[cfg(feature = "items")]
+    Items {
+        /// Items vault file (defaults to items.zkv in the data directory)
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        #[command(subcommand)]
+        cmd: ItemsCmd,
+    },
+}
+
+#[cfg(feature = "items")]
+#[derive(Subcommand)]
+enum ItemsCmd {
+    /// Create a new empty items vault
+    Init,
+    /// List items (optionally filtered by an FTS query / template / favorites)
+    Ls {
+        #[arg(long)]
+        json: bool,
+        /// Full-text query over titles and non-secret fields
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// Only items of this template id (password, note, card, wifi, ...)
+        #[arg(short = 't', long)]
+        template: Option<String>,
+        /// Only favorites
+        #[arg(long)]
+        favorite: bool,
+    },
+    /// Show one item's fields
+    Get {
+        id: i64,
+        /// Print only this field's raw value
+        #[arg(short = 'f', long)]
+        field: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the current TOTP code of an item
+    Otp { id: i64 },
+    /// Add an item from a template
+    Add {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        template: String,
+        /// Field assignment `name=value` (repeatable)
+        #[arg(long = "set", value_name = "K=V")]
+        set: Vec<String>,
+        /// Fill the password Secret field with a generated password
+        #[arg(long, num_args = 0..=1, default_missing_value = "20", value_name = "LEN")]
+        gen_password: Option<usize>,
+        /// TOTP secret or otpauth:// URI written to the Totp field
+        #[arg(long, value_name = "URI|SECRET")]
+        otpauth: Option<String>,
+        /// Mark the item as a favorite
+        #[arg(long)]
+        favorite: bool,
+    },
+    /// Delete an item
+    Rm { id: i64 },
+    /// Export all items as a JSON backup
+    Export {
+        #[arg(short = 'o', long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Import items from a JSON backup (always creates new ids)
+    Import {
+        #[arg(short = 'i', long, value_name = "FILE")]
+        input: Option<PathBuf>,
+    },
+    /// Generate a strong random password (no vault needed)
+    Gen {
+        #[arg(default_value = "20")]
+        length: usize,
+        /// Letters + digits only
+        #[arg(long)]
+        no_symbols: bool,
+        /// Drop visually ambiguous characters
+        #[arg(long)]
+        no_ambiguous: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -332,6 +416,8 @@ fn run(cli: Cli) -> Result<(), Error> {
         Command::Demo => cmd_demo(),
         Command::Run(args) => cmd_run(&globals, args),
         Command::Doctor => cmd_doctor(&globals),
+        #[cfg(feature = "items")]
+        Command::Items { file, cmd } => cmd_items(&globals, file, cmd),
     }
 }
 
@@ -1209,6 +1295,279 @@ fn cmd_doctor(cli: &Globals) -> Result<(), Error> {
             );
         }
         Err(e) => println!("  protocol stack: FAILED — {e}"),
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Items vault (`librepass items ...`): passwords / notes / cards / TOTP
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "items")]
+fn map_items_err(e: librepass_vault::Error) -> Error {
+    Error::InvalidInput(e.to_string())
+}
+
+#[cfg(feature = "items")]
+fn items_file(cli: &Globals, file: Option<&Path>) -> PathBuf {
+    match file {
+        Some(p) => p.to_path_buf(),
+        None => config::items_vault_path(&data_dir(cli)),
+    }
+}
+
+#[cfg(feature = "items")]
+fn items_passphrase(cli: &Globals, creating: bool) -> Result<String, Error> {
+    if let Some(pw) = &cli.passphrase {
+        return Ok(pw.clone());
+    }
+    if std::io::stdin().is_terminal() {
+        let prompt = if creating {
+            "New items vault passphrase: "
+        } else {
+            "Items vault passphrase: "
+        };
+        let pw = rpassword::prompt_password(prompt)?;
+        if pw.is_empty() {
+            return Err(Error::InvalidInput("empty passphrase".into()));
+        }
+        return Ok(pw);
+    }
+    Err(Error::InvalidInput(
+        "items vault passphrase required (set LIBREPASS_PASSPHRASE or --passphrase)".into(),
+    ))
+}
+
+#[cfg(feature = "items")]
+fn items_open(cli: &Globals, file: &Path) -> Result<librepass_vault::Vault, Error> {
+    if !file.exists() {
+        return Err(Error::InvalidInput(format!(
+            "items vault {} does not exist (run `librepass items init` first)",
+            file.display()
+        )));
+    }
+    let pw = items_passphrase(cli, false)?;
+    librepass_vault::Vault::open(file, &pw).map_err(map_items_err)
+}
+
+#[cfg(feature = "items")]
+fn cmd_items(cli: &Globals, file: Option<PathBuf>, cmd: ItemsCmd) -> Result<(), Error> {
+    use librepass_vault::model::{FieldKind, Item};
+    use librepass_vault::search::Filter;
+
+    if let ItemsCmd::Gen {
+        length,
+        no_symbols,
+        no_ambiguous,
+    } = cmd
+    {
+        let pw = librepass_vault::password::generate_password(length, !no_symbols, no_ambiguous)
+            .map_err(map_items_err)?;
+        println!("{pw}");
+        return Ok(());
+    }
+
+    let path = items_file(cli, file.as_deref());
+    match cmd {
+        ItemsCmd::Gen { .. } => unreachable!(),
+        ItemsCmd::Init => {
+            if path.exists() {
+                return Err(Error::InvalidInput(format!(
+                    "items vault {} already exists",
+                    path.display()
+                )));
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let pw = items_passphrase(cli, true)?;
+            librepass_vault::Vault::create(&path, &pw).map_err(map_items_err)?;
+            eprintln!("created items vault at {}", path.display());
+        }
+        ItemsCmd::Ls {
+            json,
+            query,
+            template,
+            favorite,
+        } => {
+            let vault = items_open(cli, &path)?;
+            let mut items = vault
+                .items(&Filter {
+                    query,
+                    template_id: template,
+                    favorite_only: favorite,
+                })
+                .map_err(map_items_err)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!("(no items)");
+            } else {
+                for it in &mut items {
+                    let id = it.id.unwrap_or_default();
+                    let star = if it.favorite { "*" } else { " " };
+                    let summary = it
+                        .fields
+                        .iter()
+                        .find(|f| f.kind == FieldKind::Text && !f.value.is_empty())
+                        .map(|f| f.value.clone())
+                        .unwrap_or_default();
+                    println!(
+                        "{id:>3} {star} [{}] {}  {}",
+                        it.template_id, it.title, summary
+                    );
+                }
+            }
+        }
+        ItemsCmd::Get { id, field, json } => {
+            let vault = items_open(cli, &path)?;
+            let item = vault
+                .get(id)
+                .map_err(map_items_err)?
+                .ok_or_else(|| Error::InvalidInput(format!("item {id} not found")))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&item)?);
+            } else if let Some(name) = field {
+                let value = if name == "totp" {
+                    item.totp_value()
+                        .map(librepass_vault::totp::current_totp)
+                        .transpose()
+                        .map_err(map_items_err)?
+                        .map(|c| c.to_string())
+                } else {
+                    None
+                }
+                .or_else(|| item.field_value(&name).map(str::to_string))
+                .ok_or_else(|| Error::InvalidInput(format!("field '{name}' not found")))?;
+                println!("{value}");
+            } else {
+                println!("{} [{}]", item.title, item.template_id);
+                for f in &item.fields {
+                    let v = if f.kind == FieldKind::Totp && !f.value.is_empty() {
+                        librepass_vault::totp::current_totp(&f.value)
+                            .unwrap_or_else(|_| "(invalid totp secret)".into())
+                    } else if f.kind == FieldKind::Secret {
+                        "••••••".to_string()
+                    } else {
+                        f.value.clone()
+                    };
+                    println!("  {}: {v}", f.name);
+                }
+            }
+        }
+        ItemsCmd::Otp { id } => {
+            let vault = items_open(cli, &path)?;
+            let item = vault
+                .get(id)
+                .map_err(map_items_err)?
+                .ok_or_else(|| Error::InvalidInput(format!("item {id} not found")))?;
+            let secret = item
+                .totp_value()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::InvalidInput(format!("item {id} has no TOTP secret")))?;
+            let code = librepass_vault::totp::current_totp(secret).map_err(map_items_err)?;
+            println!("{code}");
+        }
+        ItemsCmd::Add {
+            title,
+            template,
+            set,
+            gen_password,
+            otpauth,
+            favorite,
+        } => {
+            let vault = items_open(cli, &path)?;
+            let mut fields = librepass_vault::model::instantiate_template(&template)
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "unknown template '{template}' (built-ins: password, note, card, wifi, bank, ssh, identity, email)"
+                    ))
+                })?;
+            for pair in &set {
+                let (k, v) = pair.split_once('=').ok_or_else(|| {
+                    Error::InvalidInput(format!("--set expects name=value, got '{pair}'"))
+                })?;
+                match fields.iter_mut().find(|f| f.name == k) {
+                    Some(f) => f.value = v.to_string(),
+                    None => fields.push(librepass_vault::model::Field {
+                        name: k.to_string(),
+                        value: v.to_string(),
+                        kind: FieldKind::Text,
+                        protected: false,
+                    }),
+                }
+            }
+            if let Some(len) = gen_password {
+                let f = fields
+                    .iter_mut()
+                    .find(|f| f.name == "password" && f.kind == FieldKind::Secret)
+                    .ok_or_else(|| {
+                        Error::InvalidInput(
+                            "--gen-password needs a template with a password Secret field".into(),
+                        )
+                    })?;
+                f.value = librepass_vault::password::generate_password(len, true, false)
+                    .map_err(map_items_err)?;
+            }
+            if let Some(src) = otpauth {
+                let secret =
+                    librepass_vault::otpauth::resolve_totp_secret(&src).map_err(map_items_err)?;
+                match fields.iter_mut().find(|f| f.kind == FieldKind::Totp) {
+                    Some(f) => f.value = secret,
+                    None => fields.push(librepass_vault::model::Field {
+                        name: "totp".into(),
+                        value: secret,
+                        kind: FieldKind::Totp,
+                        protected: true,
+                    }),
+                }
+            }
+            let mut item = Item {
+                id: None,
+                template_id: template,
+                title,
+                fields,
+                favorite,
+                created_at: 0,
+                updated_at: 0,
+            };
+            let id = vault.insert(&mut item).map_err(map_items_err)?;
+            eprintln!("added item {id}: {}", item.title);
+            if let Some(secret) = item.totp_value()
+                && let Ok(code) = librepass_vault::totp::current_totp(secret)
+            {
+                eprintln!("totp: {code}");
+            }
+        }
+        ItemsCmd::Rm { id } => {
+            let vault = items_open(cli, &path)?;
+            vault.delete(id).map_err(map_items_err)?;
+            eprintln!("removed item {id}");
+        }
+        ItemsCmd::Export { output } => {
+            let vault = items_open(cli, &path)?;
+            let json = vault.export_json().map_err(map_items_err)?;
+            match output {
+                Some(p) => {
+                    std::fs::write(&p, json.as_bytes())?;
+                    eprintln!("exported items to {}", p.display());
+                }
+                None => println!("{json}"),
+            }
+        }
+        ItemsCmd::Import { input } => {
+            let vault = items_open(cli, &path)?;
+            let json = match input {
+                Some(p) => std::fs::read_to_string(&p)?,
+                None => {
+                    let mut s = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                    s
+                }
+            };
+            let res = vault.import_json(&json).map_err(map_items_err)?;
+            eprintln!("imported {} item(s), {} failed", res.ok, res.fail);
+        }
     }
     Ok(())
 }

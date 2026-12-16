@@ -1,0 +1,33 @@
+[package]
+name = "librepass-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Encrypted personal item vault for LibrePass (passwords, notes, cards, TOTP) — .zkv format compatible, ported from zkv's storage core"
+
+[dependencies]
+
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+data-encoding = "2"
+getrandom.workspace = true
+hmac = "0.12"
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+secrecy = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+sha1 = "0.10"
+thiserror.workspace = true
+zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

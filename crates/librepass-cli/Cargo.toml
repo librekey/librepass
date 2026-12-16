@@ -9,8 +9,16 @@ description = "Command-line interface for the LibrePass software passkey simulat
 name = "librepass"
 path = "src/main.rs"
 
+[features]
+# Personal items vault (`librepass items …`). Depends on bundled SQLite (C);
+# disable for cross-checks without a target C compiler:
+#   cargo check -p librepass-cli --no-default-features --target <triple>
+default = ["items"]
+items = ["dep:librepass-vault"]
+
 [dependencies]
 librepass-core.workspace = true
+librepass-vault = { workspace = true, optional = true }
 librekey-core.workspace = true
 
 base64.workspace = true

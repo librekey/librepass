@@ -17,7 +17,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::device::{Device, translate_report};
+use crate::device::Device;
 use crate::error::Error;
 
 /// pid.codes open-source VID (same namespace as LibreKey).
@@ -133,13 +133,10 @@ pub fn run<P: librekey_core::platform::Platform>(
     shutdown: &AtomicBool,
 ) -> Result<(), Error> {
     while !shutdown.load(Ordering::Relaxed) {
-        if let Some(mut report) = hid.recv_output(Duration::from_millis(5))? {
-            // OS HID stacks speak standard CTAPHID (INIT = 0x86, ...).
-            translate_report(&mut report);
+        if let Some(report) = hid.recv_output(Duration::from_millis(5))? {
             device.feed_packet(&report);
         }
-        for mut report in device.poll() {
-            translate_report(&mut report);
+        for report in device.poll() {
             hid.send_input(&report)?;
         }
     }
@@ -174,13 +171,11 @@ pub fn serve<P: librekey_core::platform::Platform + Send + 'static>(
         return Ok(());
     }
     while !shutdown.load(Ordering::Relaxed) {
-        if let Some(mut report) = hid.recv_output(Duration::from_millis(5))? {
+        if let Some(report) = hid.recv_output(Duration::from_millis(5))? {
             let mut dev = match device.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            // OS HID stacks speak standard CTAPHID (INIT = 0x86, ...).
-            translate_report(&mut report);
             dev.feed_packet(&report);
             drain_reports(&mut *dev, hid.as_mut())?;
             while dev.is_waiting_for_user() && !shutdown.load(Ordering::Relaxed) {
@@ -196,8 +191,7 @@ fn drain_reports<P: librekey_core::platform::Platform>(
     device: &mut Device<P>,
     hid: &mut dyn VirtualHid,
 ) -> Result<(), Error> {
-    for mut report in device.poll() {
-        translate_report(&mut report);
+    for report in device.poll() {
         hid.send_input(&report)?;
     }
     Ok(())

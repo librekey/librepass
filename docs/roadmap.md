@@ -72,6 +72,16 @@
   Tests: runtime codec (3), desktop UI helpers (4) + tray helpers (3),
   product-platform flows (2: onboard-PIN register/sign-in/remove and
   touch-deny).
+- Personal items vault (`librepass-vault`, zkv 0.3.1 integration,
+  [design/vault-integration.md](design/vault-integration.md)): `.zkv` format
+  compatible crate (Argon2id + XChaCha20-Poly1305, in-memory SQLite + FTS5,
+  8 templates, TOTP, CSPRNG password generator, otpauth parsing, JSON
+  export/import, 20 s clipboard auto-clear); desktop 保险箱 page (unlock/create
+  with the shared master passphrase, search + template chips, detail with
+  masked secrets, live TOTP, copy, favorite, edit/delete, template picker,
+  editor with password generator); CLI `librepass items init|ls|get|otp|add|rm|
+  export|import|gen`; upstream fixture compatibility + optional `zkv ls`
+  round-trip tests.
 - Simulator tray icon (`tray-icon` 0.28; StatusNotifierItem via `ksni` on
   Linux, no GTK): closing the window hides the simulator to the tray while the
   device thread and `--hid` / `--tcp` stay alive; the tray menu reopens the
@@ -111,6 +121,16 @@
 - **Linux UHID runtime verification**: the `/dev/uhid` backend and its wire
   codec are covered by cross-compilation and pure unit tests; end-to-end
   enumeration in Chrome still has to be exercised on a real Linux desktop.
+- **Items vault build requirement**: `librepass-vault` bundles SQLite (C);
+  cross-*compiling* the CLI (with default feature `items`) or the desktop app
+  needs a target-platform C compiler. Cross-check recipes use
+  `--no-default-features` (CLI) or skip the desktop. The desktop 保险箱 page
+  has no dedicated GUI automation test (logic tests only; interactive UI is
+  verified manually, same as the rest of the product GUI).
+- **Items vault save temp file**: like upstream zkv, saving writes the SQLite
+  image to a 0600 temp file (`VACUUM INTO`) before encrypting and deleting it;
+  switching to SQLite's in-memory serialization API would remove that plaintext
+  window (tracked in Next steps).
 - **Tray runtime verification**: the tray icon and hide-to-tray lifecycle are
   covered by cross-compilation (`x86_64-pc-windows-msvc`, plus `tray-icon`
   ksni for `x86_64-unknown-linux-gnu`) and unit tests for menu mapping,
@@ -135,6 +155,9 @@
    over TCP for QEMU/VM passthrough, or a Chrome DevTools virtual-authenticator
    bridge) so web apps can exercise the simulator from a browser.
 6. **Vault UX** — passphrase change / re-key, key rotation of PBKDF2
-   iterations on open, multiple profiles, `vault export`/`import`.
+   iterations on open, multiple profiles, `vault export`/`import`; unify the
+   desktop unlock flow for `vault.dat` + `items.zkv` in M3 (one passphrase
+   prompt, shared auto-lock timer), items vault: remove the plaintext temp file
+   on save, optional QR/otpauth image import, passphrase change from the UI.
 7. **Hardening** — property tests / fuzzing for the vault header parser and
    CBOR decoding, constant-time comparisons audit, zeroization review.

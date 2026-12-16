@@ -18,9 +18,14 @@ use librepass_runtime::{Runtime, RuntimeConfig};
     about = "LibrePass Desktop — software passkey vault and browser approval prompts"
 )]
 struct Args {
-    /// Vault file (defaults to the LibrePass data directory's vault.dat)
+    /// Passkey vault file (defaults to the LibrePass data directory's vault.dat)
     #[arg(long, value_name = "PATH")]
     vault: Option<PathBuf>,
+
+    /// Personal items vault file (passwords / notes / cards / TOTP, .zkv format;
+    /// defaults to items.zkv next to the passkey vault)
+    #[arg(long, value_name = "PATH")]
+    items_vault: Option<PathBuf>,
 
     /// Vault passphrase (prefer the LIBREPASS_PASSPHRASE environment variable)
     #[arg(
@@ -61,6 +66,10 @@ fn main() {
     let vault = args
         .vault
         .unwrap_or_else(|| config::vault_path(&config::default_data_dir()));
+    let items_vault = args.items_vault.unwrap_or_else(|| {
+        config::items_vault_path(vault.parent().unwrap_or_else(|| std::path::Path::new(".")))
+    });
+    let items_passphrase = args.passphrase.clone();
     let mut cfg = RuntimeConfig::new(&vault);
     cfg.passphrase = args.passphrase;
     cfg.onboard_pin = !args.client_pin;
@@ -87,7 +96,7 @@ fn main() {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
-        let view = cx.new(|cx| AppView::new(runtime, signal, cx));
+        let view = cx.new(|cx| AppView::new(runtime, signal, items_vault, items_passphrase, cx));
         cx.set_global(AppHandle(view.clone()));
         ui::open_main_window(&view, cx);
         cx.activate(true);

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/librepass-core",
+    "crates/librepass-vault",
     "crates/librepass-cli",
     "crates/librepass-runtime",
     "crates/librepass-sim",
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 librekey-core = { path = "../librekey/crates/librekey-core" }
 librepass-core = { path = "crates/librepass-core" }
+librepass-vault = { path = "crates/librepass-vault" }
 librepass-runtime = { path = "crates/librepass-runtime" }
 gpui-kit = "1.0.0"
 

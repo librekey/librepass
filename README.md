@@ -36,10 +36,13 @@ All GUI front-ends share the same authenticator runtime (`librepass-runtime`).
 
 ## Features
 
-- **Full CTAP2 / WebAuthn passkey simulation** on top of `librekey-core`:
-  discoverable (resident) credentials, non-resident credentials, `excludeList`,
-  `credProtect` levels 1–3, ES256 signatures and browser-shaped
-  `PublicKeyCredential` JSON.
+- **Full CTAP2 / WebAuthn passkey simulation** on top of `librekey-core`
+  (CTAP 2.1: `FIDO_2_1`/`FIDO_2_0`, packed self-attestation, PinUvAuthToken,
+  largeBlobs, authenticatorConfig, hmac-secret, credBlob, largeBlobKey,
+  minPinLength): up to 8 discoverable (resident) credentials, non-resident
+  credentials, `excludeList`, `credProtect` levels 1–3, ES256 signatures,
+  global signature counter for discoverable credentials (per-credential for
+  non-resident) and browser-shaped `PublicKeyCredential` JSON.
 - **Encrypted vault** — the authenticator snapshot is persisted in a single
   file protected with AES-256-GCM; the key is derived from a passphrase with
   PBKDF2-HMAC-SHA256 (100 000 iterations by default). Commits are atomic
@@ -53,6 +56,12 @@ All GUI front-ends share the same authenticator runtime (`librepass-runtime`).
     `IOHIDUserDevice`, Windows via TCP fallback (see [platforms](docs/platforms.md)).
 - **Offline management** — list, inspect and remove credentials, encrypt an
   existing plaintext vault, reset (wipe) the vault.
+- **Personal items vault (`items.zkv`)** — encrypted password/note/card/TOTP
+  manager integrated from [zkv](https://github.com/Liangdi/zkv) (`.zkv` format
+  compatible, Argon2id + XChaCha20-Poly1305, FTS5 search, 8 templates, live
+  TOTP codes, CSPRNG password generator, JSON export/import). Exposed as the
+  desktop app's 保险箱 page and the CLI's `items` subcommands; see
+  [docs/design/vault-integration.md](docs/design/vault-integration.md).
 - **Desktop passkey simulator (`librepass-sim`)** — GPUI app (via `gpui-kit`)
   emulating the LibreKey board: 4×3 keypad, 128×64 SSD1306-style OLED, status
   LED, long-press menu, PIN entry with retries, plus a console for
@@ -66,11 +75,18 @@ All GUI front-ends share the same authenticator runtime (`librepass-runtime`).
 ## LibrePass Desktop (`librepass-desktop`)
 
 The product GUI (design: [docs/design/product-gui.md](docs/design/product-gui.md)):
-a three-column window with sidebar (概览 / 通行密钥 / 活动记录 / 安全 / 设置),
+a three-column window with sidebar (概览 / 通行密钥 / 保险箱 / 活动记录 / 安全 / 设置),
 searchable passkey list, detail panel (credential ID with copy, ES256,
 resident/device-bound, credProtect, sign counter, delete with confirmation),
 status bar (vault unlocked, security-key transport, TCP bridge), activity
 log, security page (PIN scheme, Change PIN for onboard PIN mode) and settings.
+The 保险箱 page opens `items.zkv` next to `vault.dat` with the same master
+passphrase (auto-unlock/create at startup when `--passphrase` /
+`LIBREPASS_PASSPHRASE` is set, otherwise an unlock card is shown): FTS search
+and template filters, item detail with masked secrets / reveal / copy (20 s
+clipboard auto-clear) / live TOTP countdown, favorite, delete confirmation,
+template picker and editor with a 20-character password generator
+(`n` new, `/` search, Tab switches inputs, Enter saves, Esc cancels).
 Browser WebAuthn requests arrive through the virtual HID (Linux, tried by
 default) or `--tcp` and appear as centered approval / PIN-entry modals driven
 by the same `PresenceSignal`; closing the window hides it to the tray while
@@ -84,7 +100,8 @@ just desktop-hid          # force virtual HID (Linux, fails if unavailable)
 just desktop-fresh        # isolated temporary vault
 ```
 
-Flags: `--vault PATH`, `--passphrase PW` (or `LIBREPASS_PASSPHRASE`),
+Flags: `--vault PATH`, `--items-vault PATH` (defaults to `items.zkv` next to
+the passkey vault), `--passphrase PW` (or `LIBREPASS_PASSPHRASE`),
 `--client-pin` (keep clientPIN mode instead of onboard PIN), `--tcp HOST:PORT`,
 `--hid`, `--no-hid`.
 
@@ -122,6 +139,15 @@ librepass info
 librepass vault status
 librepass doctor
 
+# 3b. Personal items vault (passwords / notes / cards / TOTP, .zkv format)
+librepass items init
+librepass items add --title GitHub --template password --set username=alice \
+    --gen-password=20 --otpauth 'otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP'
+librepass items ls
+librepass items get 1 -f username
+librepass items otp 1
+librepass items export -o items-backup.json
+
 # 4. Persistent daemon over TCP (works on Linux, macOS and Windows)
 librepass run --transport tcp --listen 127.0.0.1:3210 --presence ask
 
@@ -146,7 +172,7 @@ just udev-install        # Linux: install the udev rule for /dev/uhid + /dev/hid
 just daemon-hid          # Linux: CLI daemon over the virtual FIDO HID device
 just simr                # simulator, release build
 just cli demo            # CLI shortcuts: just cli <args>, just demo, just daemon
-just test                # cargo test --workspace (also: just test-sim, just test-core)
+just test                # cargo test --workspace (also: just test-sim, just test-core, just test-vault, just test-desktop)
 just check               # cargo check --workspace --all-targets
 just check-cross         # cross-target type checks (Linux / Windows for core+cli, Windows for sim)
 just fmt                 # rustfmt only the changed .rs files (never `cargo fmt --all`)
@@ -174,6 +200,7 @@ SimpleWebAuthn, py_webauthn or webauthn-rs.
 | `demo` | Register → login → verify on a temporary vault |
 | `run [--transport hid\|tcp] [--listen addr] [--presence ask\|auto\|deny]` | Run the authenticator daemon |
 | `doctor` | Check data dir, vault and virtual HID availability |
+| `items init` / `ls` / `get` / `otp` / `add` / `rm` / `export` / `import` / `gen` | Personal items vault (`.zkv`): create; list/search (`-q`, `-t`, `--favorite`, `--json`); show item (`-f field`); current TOTP code; add with `--set k=v`, `--gen-password[=LEN]`, `--otpauth`; delete; JSON backup export/import; random password generator (`--no-symbols`, `--no-ambiguous`). `--file PATH` overrides the vault path |
 
 Global options: `--data-dir DIR` (env `LIBREPASS_DATA_DIR`), `--passphrase PW`
 (env `LIBREPASS_PASSPHRASE`) and `--pin PIN` (env `LIBREPASS_PIN`, answers
@@ -195,6 +222,11 @@ Default vault locations:
 | Linux | `$XDG_DATA_HOME/librepass/vault.dat` or `~/.local/share/librepass/vault.dat` |
 | macOS | `~/Library/Application Support/librepass/vault.dat` |
 | Windows | `%APPDATA%\librepass\vault.dat` |
+
+The personal items vault is `items.zkv` in the same directory (override with
+`--items-vault PATH` on the desktop app or `items --file PATH` on the CLI).
+The crate `librepass-vault` bundles SQLite, so cross-compiling the CLI
+(default feature `items`) or the desktop app requires a target C compiler.
 
 ## GUI simulator (`librepass-sim`)
 
@@ -292,7 +324,7 @@ Options:
 | `--hid` | Expose the same device as the platform virtual FIDO HID device (Linux `/dev/uhid`; needs `packaging/linux/70-librepass.rules`); on Linux this is tried by default and a failure is only logged |
 | `--no-hid` | Do not expose the virtual FIDO HID device |
 
-By default the simulator switches a non-PIN vault to onboard PIN (`LKS2`
+By default the simulator switches a non-PIN vault to onboard PIN (`LKS3`
 `uv_mode = internal`) so `uv: true` requests exercise the on-device PIN
 flow; the mode is persisted in the vault.
 
