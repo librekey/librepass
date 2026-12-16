@@ -22,5 +22,13 @@ getrandom.workspace = true
 gpui-kit.workspace = true
 hex.workspace = true
 
+# Tray icon: StatusNotifierItem (ksni) on Linux needs no GTK; macOS/Windows use
+# their native status-item implementations.
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = { version = "0.28", default-features = false }
+
 [dev-dependencies]
 tempfile.workspace = true

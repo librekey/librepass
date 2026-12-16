@@ -84,8 +84,12 @@ If `/dev/uhid` cannot be opened, `librepass run --transport hid` (and
      (terminal daemon: Enter approves the touch prompt, the onboard PIN is
      asked without echo); or
    - `just sim-hid` → `librepass-sim --hid` (GPUI simulator: the virtual
-     device is exposed while the window is open, the on-screen keypad answers
-     touch and PIN prompts on the OLED).
+     device is exposed while the process runs, the on-screen keypad answers
+     touch and PIN prompts on the OLED). On Linux the simulator tries this
+     automatically even without `--hid` (a missing udev rule is logged as a
+     warning and the GUI keeps running; `--no-hid` turns it off). Closing the
+     window hides it to the tray icon, so the device stays exposed in the
+     background until **Quit LibrePass** is chosen.
    `--hid` and `--tcp` may be combined; both transports then share the same
    authenticator.
 2. Verify enumeration: `librepass doctor` reports `virtual HID: working —
@@ -204,6 +208,19 @@ live device to hosts in two ways:
   simulated OLED/keypad. On macOS `--hid` only works on builds carrying the
   virtual-HID entitlement, and on Windows it returns the usual `Unsupported`
   error; the simulator otherwise works unchanged on all three platforms.
+
+The simulator lives in the system tray (`tray-icon` 0.28: `NSStatusItem` on
+macOS, notification area on Windows, StatusNotifierItem via `ksni` on Linux —
+no GTK dependency):
+
+- closing the window hides it and removes only the window; the view, device
+  thread and any `--hid` / `--tcp` transport keep running in the background;
+- the tray menu offers **Show LibrePass** (reopens the window bound to the
+  same view/device) and **Quit LibrePass**; its tooltip shows the passkey
+  count and the HID backend (`HID via linux-uhid` or `HID off`);
+- the window title bar / simulator console shows the HID status in the
+  `virtual HID` chip;
+- if the tray cannot be created, closing the window quits the app as before.
 
 ## Data directories
 

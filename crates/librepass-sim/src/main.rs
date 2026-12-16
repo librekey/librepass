@@ -7,12 +7,10 @@ use std::path::PathBuf;
 use clap::Parser;
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{
-    App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
+use gpui_kit::{App, AppContext, Entity, Global};
 use librepass_core::config;
 use librepass_sim::sim::{Sim, SimConfig};
-use librepass_sim::ui::SimView;
+use librepass_sim::ui::{self, SimView};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -43,11 +41,23 @@ struct Args {
     tcp: Option<String>,
 
     /// Expose the simulated passkey as a virtual FIDO HID device so browsers
-    /// (Chrome) can use it directly. Linux: `/dev/uhid` via uhid. macOS: needs
-    /// the `com.apple.developer.hid.virtual.device` entitlement.
+    /// (Chrome) can use it directly. Linux: `/dev/uhid` via uhid (the default
+    /// on Linux; a missing udev rule is logged and the GUI keeps running).
+    /// macOS: needs the `com.apple.developer.hid.virtual.device` entitlement.
     #[arg(long)]
     hid: bool,
+
+    /// Do not try to expose the virtual FIDO HID device (on Linux it is tried
+    /// by default when available)
+    #[arg(long, conflicts_with = "hid")]
+    no_hid: bool,
 }
+
+/// Keeps the simulator view (and its device thread / tray pump) alive after
+/// the main window is hidden to the tray.
+struct AppHandle(#[allow(dead_code)] Entity<SimView>);
+
+impl Global for AppHandle {}
 
 fn main() {
     let args = Args::parse();
@@ -58,7 +68,15 @@ fn main() {
     cfg.passphrase = args.passphrase;
     cfg.onboard_pin = !args.client_pin;
     cfg.tcp_addr = args.tcp;
-    cfg.hid = args.hid;
+    if cfg!(target_os = "linux") {
+        // On Linux a virtual FIDO HID device is what makes Chrome / libfido2
+        // see the simulator, so try it by default; without the udev rule the
+        // GUI still starts and logs why HID is unavailable.
+        cfg.hid = !args.no_hid;
+        cfg.hid_optional = !args.hid;
+    } else {
+        cfg.hid = args.hid;
+    }
 
     let sim = match Sim::spawn(cfg) {
         Ok(sim) => sim,
@@ -75,23 +93,10 @@ fn main() {
         // vertical scroll area; its scrollbar matches the dark UI).
         Theme::change(ThemeMode::Dark, None, cx);
         Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1140.), px(860.)),
-                cx,
-            ))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("LibrePass Simulator".into()),
-                ..Default::default()
-            }),
-            window_min_size: Some(size(px(980.), px(760.))),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| SimView::new(sim, window, cx))
-        })
-        .detach_and_log_err(cx);
+        let view = cx.new(|cx| SimView::new(sim, cx));
+        // Keep the view alive when the window is hidden to the tray.
+        cx.set_global(AppHandle(view.clone()));
+        ui::open_main_window(&view, cx);
         cx.activate(true);
     });
 }

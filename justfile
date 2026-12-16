@@ -12,7 +12,9 @@ default:
 
 # ── 运行 GUI 模拟器（librepass-sim）────────────────────
 
-# 启动 GUI 模拟器（debug）；参数透传：just sim --tcp 127.0.0.1:3210 --vault ./sim-vault.dat
+# 启动 GUI 模拟器（debug）；Linux 默认自动尝试暴露虚拟 FIDO HID（无权限时只记日志继续）。
+# 关闭窗口会收进系统托盘继续后台运行（托盘菜单 Show LibrePass / Quit LibrePass）。
+# 参数透传：just sim --tcp 127.0.0.1:3210 --vault ./sim-vault.dat --no-hid
 sim *args:
     cargo run -p librepass-sim -- "$@"
 

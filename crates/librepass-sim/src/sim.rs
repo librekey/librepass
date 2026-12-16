@@ -197,6 +197,10 @@ pub struct SimConfig {
     /// Expose the simulated passkey as a virtual FIDO HID device (Linux
     /// `/dev/uhid`; macOS needs the Apple virtual-HID entitlement).
     pub hid: bool,
+    /// If `hid` is set but the device cannot be opened (for example the udev
+    /// rule is not installed yet), log the reason and keep running instead of
+    /// failing `Sim::spawn`. Used by the GUI's Linux auto-expose default.
+    pub hid_optional: bool,
 }
 
 impl SimConfig {
@@ -207,6 +211,7 @@ impl SimConfig {
             onboard_pin: true,
             tcp_addr: None,
             hid: false,
+            hid_optional: false,
         }
     }
 }
@@ -233,6 +238,8 @@ pub struct Sim {
     cmd_tx: Sender<SimCommand>,
     events_rx: Receiver<SimEvent>,
     vault_path: PathBuf,
+    /// Backend name when the virtual FIDO HID device is being served.
+    hid_backend: Option<&'static str>,
 }
 
 fn lock_device(device: &Mutex<Device<SimPlatform>>) -> MutexGuard<'_, Device<SimPlatform>> {
@@ -732,41 +739,65 @@ impl Sim {
             ));
         }
 
+        let mut hid_backend: Option<&'static str> = None;
         if cfg.hid {
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
             let dev = Arc::clone(&device);
             let shutdown = Arc::new(AtomicBool::new(false));
             let log_tx = events_tx.clone();
+            // Set once the open succeeded; suppresses the duplicate "stopped"
+            // error line when `open()` itself fails (reported via `ready`).
+            let started = Arc::new(AtomicBool::new(false));
+            let started_flag = Arc::clone(&started);
             thread::Builder::new()
                 .name("librepass-sim-hid".into())
                 .spawn(move || {
-                    match librepass_core::transport::hid::serve(dev, shutdown, ready_tx) {
-                        Ok(()) => log(&log_tx, LogLevel::Info, "Virtual HID device closed"),
-                        Err(e) => log(
-                            &log_tx,
-                            LogLevel::Err,
-                            format!("Virtual HID device stopped: {e}"),
-                        ),
+                    let result = librepass_core::transport::hid::serve(dev, shutdown, ready_tx);
+                    if started_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        match result {
+                            Ok(()) => log(&log_tx, LogLevel::Info, "Virtual HID device closed"),
+                            Err(e) => log(
+                                &log_tx,
+                                LogLevel::Err,
+                                format!("Virtual HID device stopped: {e}"),
+                            ),
+                        }
                     }
                 })
                 .map_err(|e| Error::Protocol(format!("cannot spawn virtual HID thread: {e}")))?;
             match ready_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(backend)) => log(
-                    &events_tx,
-                    LogLevel::Info,
-                    format!(
-                        "Virtual FIDO HID device exposed via {backend} — hosts now see “LibrePass Virtual Passkey”"
-                    ),
-                ),
+                Ok(Ok(backend)) => {
+                    started.store(true, std::sync::atomic::Ordering::Relaxed);
+                    hid_backend = Some(backend);
+                    log(
+                        &events_tx,
+                        LogLevel::Info,
+                        format!(
+                            "Virtual FIDO HID device exposed via {backend} — hosts now see “LibrePass Virtual Passkey”"
+                        ),
+                    );
+                }
                 Ok(Err(reason)) => {
-                    return Err(Error::Unsupported(format!(
-                        "virtual HID unavailable: {reason}"
-                    )));
+                    let message = format!("virtual HID unavailable: {reason}");
+                    if cfg.hid_optional {
+                        log(
+                            &events_tx,
+                            LogLevel::Err,
+                            format!(
+                                "{message} — continuing without a virtual HID device                                  (install packaging/linux/70-librepass.rules and restart)"
+                            ),
+                        );
+                    } else {
+                        return Err(Error::Unsupported(message));
+                    }
                 }
                 Err(_) => {
-                    return Err(Error::Protocol(
-                        "virtual HID device did not start within 5 seconds".into(),
-                    ));
+                    let message = "virtual HID device did not start within 5 seconds".to_string();
+                    if cfg.hid_optional {
+                        log(&events_tx, LogLevel::Err, message);
+                    } else {
+                        return Err(Error::Protocol(message));
+                    }
                 }
             }
         }
@@ -781,11 +812,18 @@ impl Sim {
             cmd_tx,
             events_rx,
             vault_path: cfg.vault_path,
+            hid_backend,
         })
     }
 
     pub fn vault_path(&self) -> &Path {
         &self.vault_path
+    }
+
+    /// Backend name of the virtual FIDO HID device if it was exposed
+    /// (`Some("linux-uhid")` on Linux), otherwise `None`.
+    pub fn hid_backend(&self) -> Option<&'static str> {
+        self.hid_backend
     }
 
     // ---- keypad input (from the UI or tests) -----------------------------

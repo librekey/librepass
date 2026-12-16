@@ -239,13 +239,15 @@ using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
     `Arc<Mutex<Device<SimPlatform>>>` and served by
     `librepass_core::transport::tcp::serve` on a dedicated thread; the bound
     address is logged.
-  - **Virtual FIDO HID**: with `SimConfig::hid` (`--hid`) the same shared
-    device is served by `librepass_core::transport::hid::serve` on a dedicated
-    thread (Linux `/dev/uhid`). `serve` opens the platform backend, reports
-    readiness through a `SyncSender` (`Sim::spawn` surfaces `open()` errors
-    before the window opens) and pumps reports while holding the device mutex,
-    including the user-presence wait loop, exactly like the TCP bridge. The
-    sim log records the backend name once the device exists.
+  - **Virtual FIDO HID**: with `SimConfig::hid` the same shared device is
+    served by `librepass_core::transport::hid::serve` on a dedicated thread
+    (Linux `/dev/uhid`). `serve` opens the platform backend, reports readiness
+    through a `SyncSender` (`Sim::spawn` surfaces `open()` errors before the
+    window opens; with `SimConfig::hid_optional`, used by the Linux GUI
+    default, a failure is logged instead) and pumps reports while holding the
+    device mutex, including the user-presence wait loop, exactly like the TCP
+    bridge. `Sim::hid_backend()` exposes the backend name for the UI chip and
+    tray tooltip.
 - **`ui`** — GPUI view (`SimView`, built with `gpui-kit` 1.0):
   - **Device card**: LED indicator, OLED canvas (framebuffer painted as
     horizontal runs of lit pixels, scaled 3×) and the 4×3 keypad. Key caps
@@ -262,7 +264,18 @@ using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
     and nothing is clipped when the window is short.
   - A 16 ms background timer pumps `SimEvent`s / board snapshots into the view
     (`spawn_ui_pump`) so LED blinking, toasts and log updates animate without
-    user input.
+    user input. The same timer drains tray commands (`tray::poll`), so the
+    tray keeps working while the window is hidden.
+  - **Tray / background residency** (`tray` module, `tray-icon` 0.28 —
+    StatusNotifierItem via `ksni` on Linux): `SimView` is created once and
+    kept alive by a GPUI global (`AppHandle`) independent of the window.
+    Closing the window hides it (`ActivationPolicy::Accessory` on macOS +
+    `remove_window`); the view, device thread and transports keep running.
+    *Show LibrePass* reopens a window bound to the same `Entity<SimView>`,
+    *Quit LibrePass* calls `cx.quit()`. If the tray icon cannot be created,
+    closing the window quits instead.
+  - The console's status chips include a `virtual HID` chip showing the
+    backend (`linux-uhid`) or `not exposed`.
 
 ## `librekey-core` reuse
 

@@ -8,4 +8,5 @@
 
 pub mod board;
 pub mod sim;
+pub mod tray;
 pub mod ui;

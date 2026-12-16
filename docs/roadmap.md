@@ -51,17 +51,23 @@
   `UHID_SET_REPORT` error replies, short-event zero extension, output report
   type check; udev rule for `/dev/uhid` + `/dev/hidraw*` in
   `packaging/linux/70-librepass.rules` (`just udev-install`); served from the
-  CLI daemon (`--transport hid`), the GPUI simulator (`librepass-sim --hid`)
-  and just recipes `sim-hid` / `daemon-hid` — Chrome and libfido2 enumerate
-  the authenticator as *LibrePass Virtual Passkey* on Linux.
+  CLI daemon (`--transport hid`), the GPUI simulator (`librepass-sim --hid`,
+  tried by default on Linux with a warning-only fallback when the udev rule is
+  missing) and just recipes `sim-hid` / `daemon-hid` — Chrome and libfido2
+  enumerate the authenticator as *LibrePass Virtual Passkey* on Linux.
+- Simulator tray icon (`tray-icon` 0.28; StatusNotifierItem via `ksni` on
+  Linux, no GTK): closing the window hides the simulator to the tray while the
+  device thread and `--hid` / `--tcp` stay alive; the tray menu reopens the
+  window (same view/device) or quits; tooltip and the `virtual HID` status
+  chip report the HID backend.
 - macOS virtual FIDO HID device via `IOHIDUserDevice` (works when signed with
   the Apple-granted `com.apple.developer.hid.virtual.device` entitlement).
 - Windows: explicit `Unsupported` for virtual HID plus TCP fallback; all CLI
   simulation commands work.
 - Test suite: UHID wire codec (9), vault (8), WebAuthn/presence/capacity/
   credProtect/RP policy/UV onboarding (14), TCP transport (3), CLI auth
-  end-to-end (2), simulator board/controller (25) + simulator flows (4);
-  cross-target `cargo check` for Linux and Windows.
+  end-to-end (2), simulator board/controller (25) + simulator flows (4) +
+  tray helpers (3); cross-target `cargo check` for Linux and Windows.
 
 ## Limitations
 
@@ -84,6 +90,11 @@
 - **Linux UHID runtime verification**: the `/dev/uhid` backend and its wire
   codec are covered by cross-compilation and pure unit tests; end-to-end
   enumeration in Chrome still has to be exercised on a real Linux desktop.
+- **Tray runtime verification**: the tray icon and hide-to-tray lifecycle are
+  covered by cross-compilation (`x86_64-pc-windows-msvc`, plus `tray-icon`
+  ksni for `x86_64-unknown-linux-gnu`) and unit tests for menu mapping,
+  tooltip and icon drawing; interactive behaviour (menu clicks, reopen,
+  Linux StatusNotifier host) needs manual verification on each desktop.
 
 ## Next steps
 

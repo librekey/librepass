@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Div, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    KeyUpEvent, Keystroke, MouseButton, Render, SharedString, Window, canvas, div, fill, point, px,
-    rgb, size,
+    ActivationPolicy, AnyElement, AnyWindowHandle, App, Bounds, Context, Div, Entity, FocusHandle,
+    Focusable, FontWeight, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, Render, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, fill, point, px, rgb, size,
 };
 
 use librepass_core::b64url_encode;
@@ -20,6 +20,7 @@ use crate::sim::{
     AssertionOutcome, CeremonyKind, CeremonyResult, LogLevel, RegistrationOutcome, Sim, SimEvent,
     SimStatus,
 };
+use crate::tray::{self, TrayCommand};
 
 // ---- palette -----------------------------------------------------------------
 
@@ -149,6 +150,13 @@ fn oled_canvas(fb: DisplayBuffer) -> AnyElement {
 pub struct SimView {
     sim: Sim,
     focus: FocusHandle,
+    main_window: Option<AnyWindowHandle>,
+    hidden_in_tray: bool,
+    /// The tray icon was created successfully (close hides instead of quitting).
+    tray_ready: bool,
+    /// `tray::install` was attempted once; a failure is not retried on reopen.
+    tray_attempted: bool,
+    hid_backend: Option<&'static str>,
     started: Instant,
     // device mirror
     fb: DisplayBuffer,
@@ -174,12 +182,17 @@ impl Focusable for SimView {
 }
 
 impl SimView {
-    pub fn new(sim: Sim, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(sim: Sim, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        let hid_backend = sim.hid_backend();
         let mut view = Self {
             sim,
             focus,
+            main_window: None,
+            hidden_in_tray: false,
+            tray_ready: false,
+            tray_attempted: false,
+            hid_backend,
             started: Instant::now(),
             fb: DisplayBuffer::new(),
             fb_gen: u32::MAX,
@@ -198,6 +211,69 @@ impl SimView {
         view.ingest();
         spawn_ui_pump(cx);
         view
+    }
+
+    /// Install the tray icon once (the first window has opened, so the main
+    /// event loop is running — required by macOS/Windows tray backends).
+    fn ensure_tray_installed(&mut self, cx: &mut Context<Self>) {
+        if self.tray_ready || self.tray_attempted {
+            return;
+        }
+        self.tray_attempted = true;
+        match tray::install("LibrePass Virtual Passkey") {
+            Ok(()) => {
+                self.tray_ready = true;
+                self.refresh_tray_tooltip();
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Err, format!("Tray icon unavailable: {e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn refresh_tray_tooltip(&self) {
+        if self.tray_ready {
+            tray::refresh_tooltip(self.status.cred_count, self.hid_backend);
+        }
+    }
+
+    /// Close button → keep the process (and the virtual authenticator) alive
+    /// in the tray, removing only the window. The view (logs, console state,
+    /// device thread) stays intact and is reused when the window reopens.
+    pub fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.hidden_in_tray = true;
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+        let main = self.main_window.take();
+        // We are inside this window's own close handler, so remove it a tick
+        // later instead of re-entering the window update.
+        cx.defer(move |cx| {
+            if let Some(main) = main {
+                let _ = main.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        self.push_log(
+            LogLevel::Info,
+            "Window hidden to tray — LibrePass keeps running in the background",
+        );
+    }
+
+    /// Tray "Show LibrePass" / icon click: foreground the existing window, or
+    /// open a fresh window bound to the same view/device.
+    pub fn show_main_window(&mut self, cx: &mut Context<Self>) {
+        let alive = self
+            .main_window
+            .is_some_and(|main| main.update(cx, |_, _, _| ()).is_ok());
+        if !alive {
+            self.main_window = None;
+            let view = cx.entity();
+            cx.defer(move |cx| {
+                open_window_for(view, cx);
+            });
+        }
+        cx.set_activation_policy(ActivationPolicy::Regular);
+        cx.activate(true);
+        self.hidden_in_tray = false;
     }
 
     /// Pull events and snapshot changes from the simulator. Returns true when
@@ -938,6 +1014,10 @@ impl SimView {
             "{} ({} resident)",
             self.status.cred_count, self.status.resident_count
         );
+        let hid = match self.hid_backend {
+            Some(backend) => backend.to_string(),
+            None => "not exposed".to_string(),
+        };
         div()
             .flex()
             .flex_row()
@@ -955,6 +1035,15 @@ impl SimView {
                 }),
             ))
             .child(self.chip("UV mode", uv, None))
+            .child(self.chip(
+                "virtual HID",
+                hid,
+                Some(if self.hid_backend.is_some() {
+                    0x74e0a4
+                } else {
+                    0x8a6d3b
+                }),
+            ))
             .child(self.chip(
                 "device",
                 self.screen_state.summary(),
@@ -1253,7 +1342,16 @@ pub fn spawn_ui_pump(cx: &mut Context<SimView>) {
             let alive = this
                 .update(cx, |view, cx| {
                     if view.ingest() {
+                        view.refresh_tray_tooltip();
                         cx.notify();
+                    }
+                    // The tray runs while the window is hidden, so poll it here
+                    // (the pump keeps ticking even with no window attached).
+                    for command in tray::poll() {
+                        match command {
+                            TrayCommand::ShowWindow => view.show_main_window(cx),
+                            TrayCommand::Quit => cx.quit(),
+                        }
                     }
                 })
                 .is_ok();
@@ -1263,4 +1361,73 @@ pub fn spawn_ui_pump(cx: &mut Context<SimView>) {
         }
     })
     .detach();
+}
+
+/// Window geometry for the simulator main window.
+fn main_window_options(cx: &mut App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1140.), px(860.)),
+            cx,
+        ))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("LibrePass Simulator".into()),
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(980.), px(760.))),
+        ..Default::default()
+    }
+}
+
+/// Open the simulator window for an existing view and make sure the tray icon
+/// gets installed once the window (and with it the event loop) is up.
+pub fn open_main_window(view: &Entity<SimView>, cx: &mut App) {
+    open_window_for(view.clone(), cx);
+}
+
+fn open_window_for(view: Entity<SimView>, cx: &mut App) {
+    let built = view.clone();
+    let focus = view.read(cx).focus.clone();
+    let opened = gpui_kit::open_window(main_window_options(cx), cx, move |window, cx| {
+        window.focus(&focus, cx);
+        watch_close(window, cx, &built);
+        built.clone()
+    });
+    let app = view;
+    cx.spawn(async move |cx| match opened.await {
+        Ok((handle, _)) => {
+            app.update(cx, |view, cx| {
+                view.main_window = Some(handle);
+                view.hidden_in_tray = false;
+                view.ensure_tray_installed(cx);
+            });
+        }
+        Err(err) => {
+            eprintln!("librepass-sim: cannot open window: {err}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
+/// Close request: hide to the tray when the tray icon exists, otherwise quit
+/// (closing the only window with no tray would leave an unreachable process).
+fn watch_close(window: &mut Window, cx: &mut App, view: &Entity<SimView>) {
+    let weak = view.downgrade();
+    window.on_window_should_close(cx, move |_, cx| {
+        let mut hidden = false;
+        let _ = weak.update(cx, |view, cx| {
+            if view.tray_ready {
+                view.hide_to_tray(cx);
+                hidden = true;
+            }
+        });
+        if hidden {
+            false
+        } else {
+            cx.quit();
+            true
+        }
+    });
 }

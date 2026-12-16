@@ -57,8 +57,10 @@ and LED.
   LED, long-press menu, PIN entry with retries, plus a console for
   register / sign-in / change-PIN and a live activity log. Supports onboard PIN
   (`uv`) prompts end to end and can expose the same device over the TCP bridge
-  or, with `--hid` (Linux `/dev/uhid`), as a real virtual FIDO HID device that
-  Chrome and libfido2 recognise as a security key.
+  or, with `--hid` (Linux `/dev/uhid`, the default on Linux), as a real virtual
+  FIDO HID device that Chrome and libfido2 recognise as a security key. Lives
+  in the system tray: closing the window hides it and the authenticator keeps
+  running in the background until *Quit LibrePass*.
 
 ## Quick start
 
@@ -238,10 +240,14 @@ Typical flows:
 4. **TCP bridge** — start with `--tcp 127.0.0.1:3210` and the same device is
    reachable over CTAPHID/TCP (the log prints the bound address). Touch and PIN
    prompts appear on the simulated board.
-5. **Virtual FIDO HID** — on Linux start with `--hid` (after `just
-   udev-install`) and Chrome / libfido2 see *LibrePass Virtual Passkey* as a
-   security key; touch and PIN prompts appear on the simulated keypad/OLED.
-   Can be combined with `--tcp`.
+5. **Virtual FIDO HID** — on Linux the simulator exposes the virtual FIDO HID
+   device automatically (`--hid` forces it and fails if unavailable; after
+   `just udev-install`) and Chrome / libfido2 see *LibrePass Virtual Passkey*
+   as a security key; touch and PIN prompts appear on the simulated
+   keypad/OLED. Can be combined with `--tcp`.
+6. **Tray** — closing the window hides the simulator to the system tray while
+   the device (and `--hid` / `--tcp`) keeps running; pick *Show LibrePass* to
+   reopen the window or *Quit LibrePass* to exit.
 
 Options:
 
@@ -251,7 +257,8 @@ Options:
 | `--passphrase PW` | Vault passphrase (env `LIBREPASS_PASSPHRASE`) |
 | `--client-pin` | Keep clientPIN mode instead of switching the vault to onboard PIN (`uv`) |
 | `--tcp HOST:PORT` | Also serve the same device over the CTAPHID-over-TCP bridge |
-| `--hid` | Expose the same device as the platform virtual FIDO HID device (Linux `/dev/uhid`; needs `packaging/linux/70-librepass.rules`) |
+| `--hid` | Expose the same device as the platform virtual FIDO HID device (Linux `/dev/uhid`; needs `packaging/linux/70-librepass.rules`); on Linux this is tried by default and a failure is only logged |
+| `--no-hid` | Do not expose the virtual FIDO HID device |
 
 By default the simulator switches a non-PIN vault to onboard PIN (`LKS2`
 `uv_mode = internal`) so `uv: true` requests exercise the on-device PIN
