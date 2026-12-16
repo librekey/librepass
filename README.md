@@ -188,9 +188,14 @@ The window has two halves:
   long press at 700 ms.
 - **Simulator console** (the relying-party / browser side of WebAuthn):
   - **Status chips** — vault, credential count, PIN (set + retries), UV mode,
-    current on-screen state.
+    `virtual HID`, `TCP bridge` (bound address or `off`) and current on-screen
+    state.
   - **WebAuthn ceremony form** — RP ID, user name, *Require user verification*
-    toggle, **Register passkey**, **Sign in**, **Change PIN**.
+    toggle, **Register passkey**, **Sign in**, **Change PIN**. While a ceremony
+    is running or the device is waiting for keypad input, the buttons and UV
+    toggle are disabled, the card shows a `WAITING FOR KEYPAD` / `BUSY` badge
+    with a banner, and the hint tells you which keypad keys answer the prompt.
+    **Change PIN** is disabled in clientPIN mode.
   - **WebAuthn result** — what the RP received and verified:
     - *registration*: `credentialId`, COSE `publicKeyCose`, `authData` flags
       (UP / UV / AT, signCount, attestation `fmt`), `rpIdHash`,
@@ -247,7 +252,8 @@ Typical flows:
    keypad/OLED. Can be combined with `--tcp`.
 6. **Tray** — closing the window hides the simulator to the system tray while
    the device (and `--hid` / `--tcp`) keeps running; pick *Show LibrePass* to
-   reopen the window or *Quit LibrePass* to exit.
+   reopen the window or *Quit LibrePass* to exit. The tooltip shows the
+   passkey count, HID backend and the live device state (e.g. `busy: …`).
 
 Options:
 

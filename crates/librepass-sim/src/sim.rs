@@ -240,6 +240,8 @@ pub struct Sim {
     vault_path: PathBuf,
     /// Backend name when the virtual FIDO HID device is being served.
     hid_backend: Option<&'static str>,
+    /// Local `host:port` when the CTAPHID-over-TCP bridge is listening.
+    tcp_addr: Option<String>,
 }
 
 fn lock_device(device: &Mutex<Device<SimPlatform>>) -> MutexGuard<'_, Device<SimPlatform>> {
@@ -719,12 +721,14 @@ impl Sim {
             ));
         }
 
+        let mut tcp_addr: Option<String> = None;
         if let Some(addr) = &cfg.tcp_addr {
             let listener = librepass_core::transport::tcp::bind(addr)?;
             let local = listener
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|_| addr.clone());
+            tcp_addr = Some(local.clone());
             let shutdown = Arc::new(AtomicBool::new(false));
             let dev = Arc::clone(&device);
             thread::Builder::new()
@@ -813,6 +817,7 @@ impl Sim {
             events_rx,
             vault_path: cfg.vault_path,
             hid_backend,
+            tcp_addr,
         })
     }
 
@@ -824,6 +829,11 @@ impl Sim {
     /// (`Some("linux-uhid")` on Linux), otherwise `None`.
     pub fn hid_backend(&self) -> Option<&'static str> {
         self.hid_backend
+    }
+
+    /// Local `host:port` of the CTAPHID-over-TCP bridge if it is running.
+    pub fn tcp_addr(&self) -> Option<&str> {
+        self.tcp_addr.as_deref()
     }
 
     // ---- keypad input (from the UI or tests) -----------------------------

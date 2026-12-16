@@ -84,14 +84,18 @@ fn draw_icon() -> Result<Icon, String> {
         .map_err(|e| format!("invalid tray icon: {e}"))
 }
 
-fn tooltip_text(status: Option<(usize, Option<&str>)>) -> String {
+fn tooltip_text(status: Option<(usize, Option<&str>, &str)>) -> String {
     match status {
-        Some((creds, hid)) => {
+        Some((creds, hid, state)) => {
             let hid = match hid {
                 Some(backend) => format!("HID via {backend}"),
                 None => "HID off".to_string(),
             };
-            format!("LibrePass Virtual Passkey — {creds} passkey(s) — {hid}")
+            if state.is_empty() || state == "idle" {
+                format!("LibrePass Virtual Passkey — {creds} passkey(s) — {hid}")
+            } else {
+                format!("LibrePass Virtual Passkey — {creds} passkey(s) — {hid} — {state}")
+            }
         }
         None => "LibrePass Virtual Passkey".to_string(),
     }
@@ -141,9 +145,10 @@ pub fn set_tooltip(text: &str) {
     });
 }
 
-/// Format and apply the status tooltip (passkey count + HID backend).
-pub fn refresh_tooltip(creds: usize, hid_backend: Option<&str>) {
-    set_tooltip(&tooltip_text(Some((creds, hid_backend))));
+/// Format and apply the status tooltip (passkey count, HID backend and the
+/// current device state, e.g. a pending touch or PIN prompt).
+pub fn refresh_tooltip(creds: usize, hid_backend: Option<&str>, state: &str) {
+    set_tooltip(&tooltip_text(Some((creds, hid_backend, state))));
 }
 
 /// Drain tray menu clicks / icon clicks that arrived since the last poll.
@@ -182,11 +187,14 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_mentions_passkeys_and_hid() {
-        let text = tooltip_text(Some((3, Some("linux-uhid"))));
+    fn tooltip_mentions_passkeys_hid_and_state() {
+        let text = tooltip_text(Some((3, Some("linux-uhid"), "idle")));
         assert!(text.contains("3 passkey(s)"));
         assert!(text.contains("linux-uhid"));
-        let off = tooltip_text(Some((0, None)));
+        assert!(!text.contains("idle"));
+        let pending = tooltip_text(Some((3, Some("linux-uhid"), "Register? — waiting")));
+        assert!(pending.contains("Register? — waiting"));
+        let off = tooltip_text(Some((0, None, "")));
         assert!(off.contains("HID off"));
         assert_eq!(tooltip_text(None), "LibrePass Virtual Passkey");
     }

@@ -217,9 +217,10 @@ no GTK dependency):
   thread and any `--hid` / `--tcp` transport keep running in the background;
 - the tray menu offers **Show LibrePass** (reopens the window bound to the
   same view/device) and **Quit LibrePass**; its tooltip shows the passkey
-  count and the HID backend (`HID via linux-uhid` or `HID off`);
-- the window title bar / simulator console shows the HID status in the
-  `virtual HID` chip;
+  count, the HID backend (`HID via linux-uhid` or `HID off`) and the live
+  device state when the keypad is prompting or a ceremony is running;
+- the simulator console shows the HID status in the `virtual HID` chip and
+  the TCP bridge in the `TCP bridge` chip;
 - if the tray cannot be created, closing the window quits the app as before.
 
 ## Data directories

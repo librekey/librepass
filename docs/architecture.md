@@ -255,10 +255,13 @@ using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
     `*`/Backspace, `#`/Enter/Shift+3); the held-key progress bar becomes a long
     press at 700 ms.
   - **Simulator console**: status chips, WebAuthn ceremony form (RP ID, user
-    name, UV toggle, Register / Sign in / Change PIN), a **WebAuthn result**
+    name, UV toggle, Register / Sign in / Change PIN — disabled while a
+    ceremony is busy, with a `WAITING FOR KEYPAD` / `BUSY` badge and dynamic
+    keypad hint), a **WebAuthn result**
     card (credential / public key / flags / clientData summary / challenge and
     the RP verification verdict), a **Passkeys in vault** list with a
-    per-passkey remove action, and an activity log. The console column is a
+    per-passkey **copy** (credential ID → clipboard) / **remove** actions
+    (every stored passkey is listed, newest first), and an activity log. The console column is a
     `overflow_y_scrollbar()` area (gpui-component `ScrollableElement`,
     `ScrollbarMode::Always`, dark theme), so cards keep their natural height
     and nothing is clipped when the window is short.
@@ -275,7 +278,14 @@ using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
     *Quit LibrePass* calls `cx.quit()`. If the tray icon cannot be created,
     closing the window quits instead.
   - The console's status chips include a `virtual HID` chip showing the
-    backend (`linux-uhid`) or `not exposed`.
+    backend (`linux-uhid`) or `not exposed`, a `TCP bridge` chip showing the
+    bound address (green) or `off`, and the live device state chip; the tray
+    tooltip is refreshed on every state change with
+    `refresh_tooltip(creds, hid_backend, state)`.
+  - Busy-state tracking: `SimView::busy()` is true while the OLED shows a
+    `Touch`/`Pin` prompt or a button-launched ceremony is queued
+    (`pending_launch`, cleared when the prompt appears, on the ceremony result
+    / PIN-change log, or after a 30 s safety timeout).
 
 ## `librekey-core` reuse
 

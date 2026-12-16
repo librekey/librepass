@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    ActivationPolicy, AnyElement, AnyWindowHandle, App, Bounds, Context, Div, Entity, FocusHandle,
-    Focusable, FontWeight, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, Render, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, fill, point, px, rgb, size,
+    ActivationPolicy, AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context, Div,
+    Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
+    Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, fill,
+    point, px, rgb, size,
 };
 
 use librepass_core::b64url_encode;
@@ -157,6 +158,11 @@ pub struct SimView {
     /// `tray::install` was attempted once; a failure is not retried on reopen.
     tray_attempted: bool,
     hid_backend: Option<&'static str>,
+    tcp_addr: Option<String>,
+    /// Set when a console button queued a ceremony; cleared as soon as the
+    /// device shows a prompt or the ceremony finishes (prevents double-queueing
+    /// clicks before the 4 ms device tick picks the command up).
+    pending_launch: Option<Instant>,
     started: Instant,
     // device mirror
     fb: DisplayBuffer,
@@ -185,6 +191,7 @@ impl SimView {
     pub fn new(sim: Sim, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let hid_backend = sim.hid_backend();
+        let tcp_addr = sim.tcp_addr().map(str::to_owned);
         let mut view = Self {
             sim,
             focus,
@@ -193,6 +200,8 @@ impl SimView {
             tray_ready: false,
             tray_attempted: false,
             hid_backend,
+            tcp_addr,
+            pending_launch: None,
             started: Instant::now(),
             fb: DisplayBuffer::new(),
             fb_gen: u32::MAX,
@@ -234,8 +243,22 @@ impl SimView {
 
     fn refresh_tray_tooltip(&self) {
         if self.tray_ready {
-            tray::refresh_tooltip(self.status.cred_count, self.hid_backend);
+            let state = self.screen_state.summary();
+            tray::refresh_tooltip(self.status.cred_count, self.hid_backend, &state);
         }
+    }
+
+    /// The device is showing a prompt on the OLED that needs keypad input.
+    fn device_waiting(&self) -> bool {
+        matches!(
+            self.screen_state,
+            ScreenState::Touch { .. } | ScreenState::Pin { .. }
+        )
+    }
+
+    /// A ceremony is running (or was just queued by a console button).
+    fn busy(&self) -> bool {
+        self.device_waiting() || self.pending_launch.is_some()
     }
 
     /// Close button → keep the process (and the virtual authenticator) alive
@@ -283,6 +306,9 @@ impl SimView {
         while let Some(ev) = self.sim.try_recv_event() {
             match ev {
                 SimEvent::Log(level, text) => {
+                    if text == "Onboard PIN updated" || text.starts_with("PIN change failed") {
+                        self.pending_launch = None;
+                    }
                     self.push_log(level, text);
                     dirty = true;
                 }
@@ -293,6 +319,7 @@ impl SimView {
                     }
                 }
                 SimEvent::Ceremony(result) => {
+                    self.pending_launch = None;
                     self.result = Some(result);
                     dirty = true;
                 }
@@ -303,6 +330,18 @@ impl SimView {
             self.fb_gen = snap.generation;
             self.fb = snap.screen;
             self.screen_state = snap.state;
+            if self.device_waiting() {
+                // The queued operation reached the device and is prompting.
+                self.pending_launch = None;
+            }
+            dirty = true;
+        }
+        if self
+            .pending_launch
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            // Safety net: never leave the console buttons disabled forever.
+            self.pending_launch = None;
             dirty = true;
         }
         if snap.led != self.led {
@@ -419,8 +458,23 @@ impl SimView {
 
     // ---- console actions --------------------------------------------------
 
+    fn reject_when_busy(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy() {
+            self.push_log(
+                LogLevel::Info,
+                "Device is busy — answer the pending prompt on the keypad first",
+            );
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn on_register(&mut self, cx: &mut Context<Self>) {
         self.field_focus = None;
+        if self.reject_when_busy(cx) {
+            return;
+        }
         let rp = self.rp_input.trim().to_string();
         let user = self.user_input.trim().to_string();
         if rp.is_empty() || user.is_empty() {
@@ -428,24 +482,41 @@ impl SimView {
             cx.notify();
             return;
         }
+        self.pending_launch = Some(Instant::now());
         self.sim.register(&rp, &user, self.require_uv);
         cx.notify();
     }
 
     fn on_sign_in(&mut self, cx: &mut Context<Self>) {
         self.field_focus = None;
+        if self.reject_when_busy(cx) {
+            return;
+        }
         let rp = self.rp_input.trim().to_string();
         if rp.is_empty() {
             self.push_log(LogLevel::Err, "Enter an RP ID first");
             cx.notify();
             return;
         }
+        self.pending_launch = Some(Instant::now());
         self.sim.sign_in(&rp, self.require_uv);
         cx.notify();
     }
 
     fn on_change_pin(&mut self, cx: &mut Context<Self>) {
         self.field_focus = None;
+        if self.reject_when_busy(cx) {
+            return;
+        }
+        if !self.status.uv_internal {
+            self.push_log(
+                LogLevel::Err,
+                "Change PIN needs onboard PIN mode (this vault uses clientPIN)",
+            );
+            cx.notify();
+            return;
+        }
+        self.pending_launch = Some(Instant::now());
         self.sim.change_pin();
         cx.notify();
     }
@@ -477,12 +548,19 @@ impl SimView {
                     .border_color(rgb(0x1b2330))
                     .rounded(px(14.))
                     .child(oled_canvas(self.fb.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x4f5d72))
-                            .child("SSD1306 128×64 · onboard PIN · USB"),
-                    ),
+                    .child(div().text_xs().text_color(rgb(0x4f5d72)).child(format!(
+                        "SSD1306 128×64 · {} · {}",
+                        if self.status.uv_internal {
+                            "onboard PIN"
+                        } else {
+                            "clientPIN"
+                        },
+                        if self.hid_backend.is_some() {
+                            "USB HID"
+                        } else {
+                            "no virtual HID"
+                        }
+                    ))),
             )
             .child(self.render_keypad(cx))
             .child(
@@ -891,8 +969,9 @@ impl SimView {
             );
         }
         let mut list = div().flex().flex_col().gap(px(4.));
-        for (i, c) in creds.iter().rev().take(3).enumerate() {
+        for (i, c) in creds.iter().rev().enumerate() {
             let raw = b64url_encode(&c.credential_id);
+            let copy_text = raw.clone();
             let short_id = format!("{}…", &raw[..10.min(raw.len())]);
             let meta = format!(
                 "{} · prot {} · signs {}",
@@ -927,6 +1006,31 @@ impl SimView {
                     .child(div().flex_none().text_xs().text_color(rgb(DIM)).child(meta))
                     .child(
                         div()
+                            .id(("passkey-copy", i))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(0x8a97ab))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(ACCENT)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(
+                                    move |this, _ev: &gpui_kit::MouseDownEvent, _window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.clone(),
+                                        ));
+                                        this.push_log(
+                                            LogLevel::Info,
+                                            "Copied credential ID to clipboard",
+                                        );
+                                        cx.notify();
+                                    },
+                                ),
+                            )
+                            .child("copy"),
+                    )
+                    .child(
+                        div()
                             .id(("passkey-rm", i))
                             .flex_none()
                             .text_xs()
@@ -947,12 +1051,6 @@ impl SimView {
             );
         }
         card = card.child(list);
-        if creds.len() > 3 {
-            card = card.child(div().text_xs().text_color(rgb(DIM)).child(format!(
-                "+{} more in vault (remove the newest to see older ones)",
-                creds.len() - 3
-            )));
-        }
         card
     }
 
@@ -1018,6 +1116,7 @@ impl SimView {
             Some(backend) => backend.to_string(),
             None => "not exposed".to_string(),
         };
+        let tcp = self.tcp_addr.clone().unwrap_or_else(|| "off".to_string());
         div()
             .flex()
             .flex_row()
@@ -1042,6 +1141,15 @@ impl SimView {
                     0x74e0a4
                 } else {
                     0x8a6d3b
+                }),
+            ))
+            .child(self.chip(
+                "TCP bridge",
+                tcp,
+                Some(if self.tcp_addr.is_some() {
+                    0x74e0a4
+                } else {
+                    0x3d4757
                 }),
             ))
             .child(self.chip(
@@ -1108,6 +1216,9 @@ impl SimView {
 
     fn render_ceremony_card(&self, cx: &mut Context<Self>) -> Div {
         let uv_on = self.require_uv;
+        let busy = self.busy();
+        let waiting = self.device_waiting();
+        let onboard = self.status.uv_internal;
         let toggle = div()
             .id("uv-toggle")
             .flex()
@@ -1117,8 +1228,15 @@ impl SimView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &gpui_kit::MouseDownEvent, _window, cx| {
-                    this.require_uv = !this.require_uv;
-                    this.field_focus = None;
+                    if this.busy() {
+                        this.push_log(
+                            LogLevel::Info,
+                            "Device is busy — answer the pending prompt on the keypad first",
+                        );
+                    } else {
+                        this.require_uv = !this.require_uv;
+                        this.field_focus = None;
+                    }
                     cx.notify();
                 }),
             )
@@ -1144,15 +1262,25 @@ impl SimView {
                     .child("Require user verification (PIN)"),
             );
 
-        let hint = if self.require_uv && !self.status.pin_set {
-            "UV is on and no PIN is set yet: Register provisions the onboard PIN (New PIN → Repeat PIN → Confirm)."
+        let hint = if waiting {
+            match &self.screen_state {
+                ScreenState::Pin { .. } => "Device is asking for the PIN on the OLED — type it on the keypad, then press # (hold # cancels).".to_string(),
+                _ => "Device is waiting for confirmation on the OLED — press # on the keypad to approve, or * to deny.".to_string(),
+            }
+        } else if busy {
+            "Ceremony queued — waiting for the device to answer…".to_string()
+        } else if !onboard {
+            "Vault is in clientPIN mode: onboard PIN prompts and Change PIN are unavailable (touch-only ceremonies work; CLI: librepass pin onboard).".to_string()
+        } else if self.require_uv && !self.status.pin_set {
+            "UV is on and no PIN is set yet: Register provisions the onboard PIN (New PIN → Repeat PIN → Confirm).".to_string()
         } else if self.require_uv {
-            "UV is on: the device asks for the onboard PIN before confirming with #."
+            "UV is on: the device asks for the onboard PIN before confirming with #.".to_string()
         } else {
             "UV is off: the device only asks for touch confirmation (# Confirm / * Deny)."
+                .to_string()
         };
 
-        div()
+        let mut card = div()
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -1160,12 +1288,53 @@ impl SimView {
             .rounded(px(12.))
             .bg(rgb(0x131923))
             .border_1()
-            .border_color(rgb(0x222c3b))
+            .border_color(if waiting {
+                rgb(0x2a5d7a)
+            } else {
+                rgb(0x222c3b)
+            })
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("WebAuthn ceremony"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("WebAuthn ceremony"),
+                    )
+                    .child(self.pill(
+                        if waiting {
+                            "WAITING FOR KEYPAD"
+                        } else if busy {
+                            "BUSY"
+                        } else {
+                            "READY"
+                        },
+                        if waiting {
+                            0x9fd8f5
+                        } else if busy {
+                            0xf2c46d
+                        } else {
+                            0x74e0a4
+                        },
+                        if waiting {
+                            0x122235
+                        } else if busy {
+                            0x2f2616
+                        } else {
+                            0x13261f
+                        },
+                        if waiting {
+                            0x1e3f57
+                        } else if busy {
+                            0x57431f
+                        } else {
+                            0x1f4a37
+                        },
+                    )),
             )
             .child(
                 div()
@@ -1175,29 +1344,60 @@ impl SimView {
                     .child(self.render_text_field(Field::Rp, "RP ID", &self.rp_input, cx))
                     .child(self.render_text_field(Field::User, "User name", &self.user_input, cx)),
             )
-            .child(toggle)
-            .child(
+            .child(toggle);
+        if busy {
+            let banner = if waiting {
+                "● Prompt on device — use the keypad / # * keys"
+            } else {
+                "● Running ceremony…"
+            };
+            card = card.child(
                 div()
                     .flex()
-                    .flex_row()
+                    .items_center()
                     .gap(px(8.))
-                    .child(self.action_btn(
-                        "btn-register",
-                        "Register passkey",
-                        true,
-                        Self::on_register,
-                        cx,
-                    ))
-                    .child(self.action_btn("btn-sign-in", "Sign in", false, Self::on_sign_in, cx))
-                    .child(self.action_btn(
-                        "btn-change-pin",
-                        "Change PIN",
-                        false,
-                        Self::on_change_pin,
-                        cx,
-                    )),
-            )
-            .child(div().text_xs().text_color(rgb(DIM)).child(hint))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(rgb(0x122235))
+                    .border_1()
+                    .border_color(rgb(0x1e3f57))
+                    .text_xs()
+                    .text_color(rgb(0x9fd8f5))
+                    .child(banner),
+            );
+        }
+        card.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .child(self.action_btn(
+                    "btn-register",
+                    "Register passkey",
+                    true,
+                    !busy,
+                    Self::on_register,
+                    cx,
+                ))
+                .child(self.action_btn(
+                    "btn-sign-in",
+                    "Sign in",
+                    false,
+                    !busy,
+                    Self::on_sign_in,
+                    cx,
+                ))
+                .child(self.action_btn(
+                    "btn-change-pin",
+                    "Change PIN",
+                    false,
+                    !busy && onboard,
+                    Self::on_change_pin,
+                    cx,
+                )),
+        )
+        .child(div().text_xs().text_color(rgb(DIM)).child(hint))
     }
 
     fn action_btn(
@@ -1205,15 +1405,18 @@ impl SimView {
         id: &'static str,
         label: &'static str,
         primary: bool,
+        enabled: bool,
         on: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (bg, hover_bg, fg, border) = if primary {
+        let (bg, hover_bg, fg, border) = if !enabled {
+            (rgb(0x141a24), rgb(0x141a24), rgb(0x566275), rgb(0x222b38))
+        } else if primary {
             (rgb(0x63d2ff), rgb(0x84dcff), rgb(0x06131d), rgb(0x9be5ff))
         } else {
             (rgb(0x1a2433), rgb(0x243146), rgb(0xd9e6f5), rgb(0x2f3d52))
         };
-        div()
+        let mut el = div()
             .id(id)
             .flex()
             .items_center()
@@ -1226,14 +1429,19 @@ impl SimView {
             .border_color(border)
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(fg)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev: &gpui_kit::MouseDownEvent, _window, cx| on(this, cx)),
-            )
-            .child(label)
+            .text_color(fg);
+        if enabled {
+            el = el
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &gpui_kit::MouseDownEvent, _window, cx| {
+                        on(this, cx)
+                    }),
+                );
+        }
+        el.child(label)
     }
 
     fn render_log(&self) -> Div {

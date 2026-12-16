@@ -58,8 +58,12 @@
 - Simulator tray icon (`tray-icon` 0.28; StatusNotifierItem via `ksni` on
   Linux, no GTK): closing the window hides the simulator to the tray while the
   device thread and `--hid` / `--tcp` stay alive; the tray menu reopens the
-  window (same view/device) or quits; tooltip and the `virtual HID` status
-  chip report the HID backend.
+  window (same view/device) or quits; tooltip and the `virtual HID` / `TCP
+  bridge` status chips report the transports, and the tooltip adds the live
+  device state. Console polish: busy-state disabling of ceremony buttons and
+  the UV toggle with `WAITING FOR KEYPAD` / `BUSY` badge, dynamic keypad
+  hint, Change PIN disabled in clientPIN mode, all passkeys listed with
+  copy-to-clipboard + remove.
 - macOS virtual FIDO HID device via `IOHIDUserDevice` (works when signed with
   the Apple-granted `com.apple.developer.hid.virtual.device` entitlement).
 - Windows: explicit `Unsupported` for virtual HID plus TCP fallback; all CLI
