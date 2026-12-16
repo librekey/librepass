@@ -1,0 +1,828 @@
+//! `librepass` — command-line interface for the LibrePass software passkey
+//! authenticator simulator.
+
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use librekey_core::storage::Storage;
+use librepass_core::config;
+use librepass_core::info::DeviceInfo;
+use librepass_core::platform::spawn_stdin_presence;
+use librepass_core::transport::{hid, tcp};
+use librepass_core::vault::{self, DEFAULT_ITERATIONS, FileStorage};
+use librepass_core::webauthn::{self, AssertionOptions, RegistrationOptions};
+use librepass_core::{
+    Device, Error, PresenceMode, b64url_decode, b64url_encode, decode_id,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "librepass",
+    version,
+    about = "LibrePass — software passkey (FIDO2/CTAP2) authenticator simulator",
+    long_about = "LibrePass simulates a FIDO2/passkey security key in software on Linux, macOS and Windows.\n\
+                  It reuses the LibreKey protocol core, stores credentials in an optionally encrypted vault,\n\
+                  and can simulate WebAuthn ceremonies or expose a CTAPHID transport (TCP bridge or virtual HID)."
+)]
+struct Cli {
+    /// Directory holding vault.dat (defaults to the OS application-data directory)
+    #[arg(long, global = true, env = "LIBREPASS_DATA_DIR", value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// Vault passphrase (prefer the LIBREPASS_PASSPHRASE environment variable;
+    /// prompted on a terminal when the vault is encrypted)
+    #[arg(long, global = true, env = "LIBREPASS_PASSPHRASE", hide_env_values = true, value_name = "PW")]
+    passphrase: Option<String>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show authenticator getInfo, vault state and platform capabilities
+    Info {
+        /// Emit JSON instead of a human-readable report
+        #[arg(long)]
+        json: bool,
+    },
+    /// List credentials stored in the vault
+    List {
+        /// Emit JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one credential from the vault (offline management)
+    Remove {
+        /// Credential ID (hex or base64url)
+        credential_id: String,
+    },
+    /// Wipe all credentials and reset the authenticator
+    Reset {
+        /// Do not ask for confirmation
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Vault inspection and at-rest encryption
+    Vault {
+        #[command(subcommand)]
+        cmd: VaultCmd,
+    },
+    /// Simulate a WebAuthn registration (CTAP2 makeCredential) and print the
+    /// browser-shaped PublicKeyCredential JSON
+    Register(RegisterArgs),
+    /// Simulate a WebAuthn authentication (CTAP2 getAssertion) and print the
+    /// browser-shaped assertion JSON
+    Login(LoginArgs),
+    /// Verify a login assertion JSON against the COSE public key printed by register
+    VerifyAssertion(VerifyArgs),
+    /// Run a self-contained register -> login -> verify demo on a temporary vault
+    Demo,
+    /// Run the persistent authenticator daemon over a transport
+    Run(RunArgs),
+    /// Check the environment: data dir, vault and virtual HID availability
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum VaultCmd {
+    /// Show the vault path, encryption status and size
+    Status,
+    /// Encrypt an existing plaintext vault with a passphrase
+    Encrypt,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PresenceArg {
+    /// Confirm automatically (hands-free simulation)
+    Auto,
+    /// Ask on the terminal: Enter approves, "no" cancels
+    Ask,
+    /// Always decline
+    Deny,
+}
+
+impl PresenceArg {
+    fn to_mode(self) -> PresenceMode {
+        match self {
+            PresenceArg::Auto => PresenceMode::Auto,
+            PresenceArg::Ask => PresenceMode::Interactive,
+            PresenceArg::Deny => PresenceMode::Deny,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TransportArg {
+    /// User-space virtual FIDO HID device (Linux uhid, macOS IOHIDUserDevice)
+    Hid,
+    /// CTAPHID over TCP (64-byte report frames); works on every OS
+    Tcp,
+}
+
+#[derive(Args)]
+struct RegisterArgs {
+    /// Relying party ID (e.g. example.com)
+    #[arg(long)]
+    rp_id: String,
+    /// Relying party display name (defaults to rp-id)
+    #[arg(long)]
+    rp_name: Option<String>,
+    /// User ID (UTF-8 string, 1..=64 bytes)
+    #[arg(long)]
+    user_id: String,
+    /// User name (defaults to user-id)
+    #[arg(long)]
+    user_name: Option<String>,
+    /// User display name (defaults to user-name)
+    #[arg(long)]
+    user_display_name: Option<String>,
+    /// WebAuthn origin (defaults to https://<rp-id>)
+    #[arg(long)]
+    origin: Option<String>,
+    /// Challenge (base64url); random 32 bytes if omitted
+    #[arg(long)]
+    challenge: Option<String>,
+    /// Create a non-resident (server-side) credential instead of a discoverable passkey
+    #[arg(long)]
+    non_resident: bool,
+    /// credProtect extension level (1..=3)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
+    cred_protect: Option<u8>,
+    /// User-presence policy
+    #[arg(long, value_enum, default_value = "auto")]
+    presence: PresenceArg,
+    /// Print compact single-line JSON
+    #[arg(long)]
+    compact: bool,
+}
+
+#[derive(Args)]
+struct LoginArgs {
+    /// Relying party ID (e.g. example.com)
+    #[arg(long)]
+    rp_id: String,
+    /// WebAuthn origin (defaults to https://<rp-id>)
+    #[arg(long)]
+    origin: Option<String>,
+    /// Challenge (base64url); random 32 bytes if omitted
+    #[arg(long)]
+    challenge: Option<String>,
+    /// Allowed credential ID (hex or base64url); repeatable. When omitted a
+    /// discoverable passkey for the RP is used.
+    #[arg(long = "credential-id", value_name = "ID")]
+    credential_ids: Vec<String>,
+    /// User-presence policy
+    #[arg(long, value_enum, default_value = "auto")]
+    presence: PresenceArg,
+    /// Print compact single-line JSON
+    #[arg(long)]
+    compact: bool,
+}
+
+#[derive(Args)]
+struct VerifyArgs {
+    /// Relying party ID the assertion was created for
+    #[arg(long)]
+    rp_id: String,
+    /// COSE public key from the register output's `publicKeyCose` field (base64url)
+    #[arg(long)]
+    cose_key: String,
+    /// Path to the JSON printed by `librepass login`
+    #[arg(long)]
+    assertion: PathBuf,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Transport to expose
+    #[arg(long, value_enum, default_value = "hid")]
+    transport: TransportArg,
+    /// Listen address for `--transport tcp`
+    #[arg(long, default_value = "127.0.0.1:3210")]
+    listen: String,
+    /// User-presence policy (ask = confirm on this terminal)
+    #[arg(long, value_enum, default_value = "ask")]
+    presence: PresenceArg,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+/// Global options shared by all subcommands.
+#[derive(Clone)]
+struct Globals {
+    data_dir: Option<PathBuf>,
+    passphrase: Option<String>,
+}
+
+fn run(cli: Cli) -> Result<(), Error> {
+    let globals = Globals {
+        data_dir: cli.data_dir,
+        passphrase: cli.passphrase,
+    };
+    match cli.command {
+        Command::Info { json } => cmd_info(&globals, json),
+        Command::List { json } => cmd_list(&globals, json),
+        Command::Remove { credential_id } => cmd_remove(&globals, &credential_id),
+        Command::Reset { yes } => cmd_reset(&globals, yes),
+        Command::Vault { cmd } => cmd_vault(&globals, cmd),
+        Command::Register(args) => cmd_register(&globals, args),
+        Command::Login(args) => cmd_login(&globals, args),
+        Command::VerifyAssertion(args) => cmd_verify_assertion(args),
+        Command::Demo => cmd_demo(),
+        Command::Run(args) => cmd_run(&globals, args),
+        Command::Doctor => cmd_doctor(&globals),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+fn data_dir(cli: &Globals) -> PathBuf {
+    cli.data_dir
+        .clone()
+        .unwrap_or_else(config::default_data_dir)
+}
+
+fn vault_file(cli: &Globals) -> PathBuf {
+    config::vault_path(&data_dir(cli))
+}
+
+fn decode_challenge(arg: Option<String>) -> Result<Vec<u8>, Error> {
+    match arg {
+        Some(s) => b64url_decode(&s)
+            .map_err(|e| Error::InvalidInput(format!("invalid --challenge (base64url): {e}"))),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Resolve the passphrase for opening the vault: flag/env first, then an
+/// interactive prompt when the vault is encrypted and stdin is a terminal.
+fn resolve_passphrase(cli: &Globals) -> Result<Option<String>, Error> {
+    if let Some(pw) = &cli.passphrase {
+        return Ok(Some(pw.clone()));
+    }
+    let path = vault_file(cli);
+    if path.exists() {
+        let status = vault::vault_status(&path)?;
+        if status.encrypted && std::io::stdin().is_terminal() {
+            let pw = rpassword::prompt_password("Vault passphrase: ")?;
+            return Ok(Some(pw));
+        }
+    }
+    Ok(None)
+}
+
+fn maybe_notice_plaintext(path: &Path, passphrase: Option<&str>) -> Result<(), Error> {
+    if passphrase.is_none() {
+        let status = vault::vault_status(path)?;
+        if !status.exists {
+            eprintln!(
+                "note: creating an unencrypted vault at {} (set LIBREPASS_PASSPHRASE to encrypt at rest)",
+                path.display()
+            );
+        } else if !status.encrypted {
+            eprintln!(
+                "note: vault {} is unencrypted (set LIBREPASS_PASSPHRASE or run `librepass vault encrypt`)",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn build_device(
+    path: &Path,
+    passphrase: Option<&str>,
+    presence: PresenceArg,
+) -> Result<Device, Error> {
+    let mode = presence.to_mode();
+    let device = Device::open(path, passphrase, mode)?;
+    if mode == PresenceMode::Interactive {
+        spawn_stdin_presence(device.platform().signal());
+    }
+    Ok(device)
+}
+
+fn print_json(value: &serde_json::Value, compact: bool) -> Result<(), Error> {
+    let text = if compact {
+        serde_json::to_string(value)?
+    } else {
+        serde_json::to_string_pretty(value)?
+    };
+    println!("{text}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// info / list / remove / reset
+// ---------------------------------------------------------------------------
+
+fn cmd_info(cli: &Globals, as_json: bool) -> Result<(), Error> {
+    let dir = data_dir(cli);
+    let path = config::vault_path(&dir);
+    let passphrase = resolve_passphrase(cli)?;
+    let status = vault::vault_status(&path)?;
+    let mut device = build_device(&path, passphrase.as_deref(), PresenceArg::Auto)?;
+    let info = DeviceInfo::parse(&device.get_info()?)?;
+    let state = device.engine().state();
+    let total = state.cred_count;
+    let resident = state.creds[..total].iter().filter(|c| c.is_resident()).count();
+
+    if as_json {
+        let value = serde_json::json!({
+            "platform": config::platform_name(),
+            "arch": std::env::consts::ARCH,
+            "dataDir": dir,
+            "vault": {
+                "path": path,
+                "exists": status.exists,
+                "encrypted": status.encrypted,
+                "iterations": status.iterations,
+                "fileSize": status.file_size,
+                "snapshotSize": status.snapshot_size,
+                "capacity": vault::CAPACITY,
+            },
+            "virtualHid": match hid::availability() { Ok(name) => serde_json::json!({"available": true, "backend": name}), Err(reason) => serde_json::json!({"available": false, "reason": reason}) },
+            "credentials": {"total": total, "resident": resident, "max": librekey_core::state::MAX_CREDENTIALS},
+            "getInfo": info,
+        });
+        return print_json(&value, false);
+    }
+
+    println!("Platform: {} ({})", config::platform_name(), std::env::consts::ARCH);
+    match hid::availability() {
+        Ok(name) => println!("Virtual HID: available — {name}"),
+        Err(reason) => println!("Virtual HID: unavailable — {reason}"),
+    }
+    println!("Data dir: {}", dir.display());
+    if !status.exists {
+        println!("Vault: {} (not created yet; capacity {} bytes)", path.display(), vault::CAPACITY);
+    } else if status.encrypted {
+        println!(
+            "Vault: {} — encrypted (AES-256-GCM, PBKDF2-HMAC-SHA256 {} iterations)",
+            path.display(),
+            status.iterations
+        );
+        println!("Vault size: {} / {} bytes (on disk {} bytes)", status.snapshot_size, vault::CAPACITY, status.file_size);
+    } else {
+        println!("Vault: {} — unencrypted (development mode)", path.display());
+        println!("Vault size: {} / {} bytes", status.snapshot_size, vault::CAPACITY);
+    }
+    println!("Credentials: {resident} resident / {total} total (capacity {})", librekey_core::state::MAX_CREDENTIALS);
+    println!("getInfo:");
+    println!("  versions: {}", info.versions.join(", "));
+    println!("  extensions: {}", if info.extensions.is_empty() { "-".into() } else { info.extensions.join(", ") });
+    match info.aaguid_ascii() {
+        Some(text) => println!("  aaguid: {} (\"{}\")", info.aaguid, text),
+        None => println!("  aaguid: {}", info.aaguid),
+    }
+    let options: Vec<String> = info.options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    println!("  options: {}", options.join(" "));
+    println!("  maxMsgSize: {}", info.max_msg_size);
+    println!("  pinUvAuthProtocols: {:?}", info.pin_uv_auth_protocols);
+    println!("  maxCredentialCountInList: {}", info.max_credential_count_in_list);
+    println!("  maxCredentialIdLength: {}", info.max_credential_id_length);
+    println!("  transports: {}", info.transports.join(", "));
+    println!("  algorithms: {}", info.algorithms.join(", "));
+    println!("  minPINLength: {}", info.min_pin_length);
+    println!("  firmwareVersion: 0x{:08x}", info.firmware_version);
+    println!("  remainingDiscoverableCredentials: {}", info.remaining_discoverable_credentials);
+    Ok(())
+}
+
+fn credential_json(index: usize, c: &librekey_core::state::StoredCredential) -> serde_json::Value {
+    serde_json::json!({
+        "index": index,
+        "credentialId": b64url_encode(&c.cred_id),
+        "userId": String::from_utf8_lossy(c.user_id()),
+        "userName": String::from_utf8_lossy(c.user_name()),
+        "userDisplayName": String::from_utf8_lossy(c.user_display()),
+        "rpIdHash": hex::encode(c.rp_id_hash),
+        "resident": c.is_resident(),
+        "credProtect": c.cred_protect(),
+        "signCount": c.sign_count,
+        "seq": c.seq,
+    })
+}
+
+fn cmd_list(cli: &Globals, as_json: bool) -> Result<(), Error> {
+    let path = vault_file(cli);
+    let passphrase = resolve_passphrase(cli)?;
+    let device = build_device(&path, passphrase.as_deref(), PresenceArg::Auto)?;
+    let state = device.engine().state();
+    let creds: Vec<&librekey_core::state::StoredCredential> =
+        state.creds[..state.cred_count].iter().collect();
+
+    if as_json {
+        let items: Vec<serde_json::Value> = creds
+            .iter()
+            .enumerate()
+            .map(|(i, c)| credential_json(i, c))
+            .collect();
+        return print_json(&serde_json::json!({ "credentials": items }), false);
+    }
+
+    if creds.is_empty() {
+        println!("No credentials stored in {}.", path.display());
+        return Ok(());
+    }
+    println!("{:<3} {:<44} {:<16} {:<40} {:<4} {:<4} {:>6} {:>5}", "IDX", "CREDENTIAL ID (b64url)", "USER", "RP ID HASH (sha256)", "RK", "PROT", "SIGNS", "SEQ");
+    for (i, c) in creds.iter().enumerate() {
+        let user = if !c.user_name().is_empty() {
+            String::from_utf8_lossy(c.user_name()).into_owned()
+        } else {
+            String::from_utf8_lossy(c.user_id()).into_owned()
+        };
+        println!(
+            "{:<3} {:<44} {:<16} {:<40} {:<4} {:<4} {:>6} {:>5}",
+            i,
+            b64url_encode(&c.cred_id),
+            truncate(&user, 16),
+            hex::encode(c.rp_id_hash),
+            if c.is_resident() { "yes" } else { "no" },
+            c.cred_protect(),
+            c.sign_count,
+            c.seq,
+        );
+    }
+    Ok(())
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn cmd_remove(cli: &Globals, credential_id: &str) -> Result<(), Error> {
+    let id = decode_id(credential_id).map_err(Error::InvalidInput)?;
+    let path = vault_file(cli);
+    let passphrase = resolve_passphrase(cli)?;
+    let mut storage = FileStorage::open(&path, passphrase.as_deref())?;
+    let mut state = librekey_core::state::State::load(&mut storage)
+        .map_err(|e| Error::Protocol(format!("cannot load state snapshot: {e:?}")))?;
+    let index = state
+        .find_by_cred_id(&id)
+        .ok_or_else(|| Error::InvalidInput("no credential with that ID in the vault".into()))?;
+    let removed = state.creds[index];
+    state.remove_credential(index);
+    state
+        .commit(&mut storage)
+        .map_err(|e| Error::Protocol(format!("cannot commit state snapshot: {e:?}")))?;
+    println!(
+        "removed credential {} (user: {})",
+        b64url_encode(&removed.cred_id),
+        String::from_utf8_lossy(removed.user_name())
+    );
+    Ok(())
+}
+
+fn cmd_reset(cli: &Globals, yes: bool) -> Result<(), Error> {
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(Error::InvalidInput(
+                "pass --yes to reset in non-interactive mode".into(),
+            ));
+        }
+        eprint!("This wipes every credential in the vault. Continue? [y/N]: ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let answer = line.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            println!("aborted");
+            return Ok(());
+        }
+    }
+    let path = vault_file(cli);
+    let passphrase = resolve_passphrase(cli)?;
+    let mut storage = FileStorage::open(&path, passphrase.as_deref())?;
+    storage
+        .wipe()
+        .map_err(|e| Error::Protocol(format!("vault wipe failed: {e:?}")))?;
+    println!("authenticator reset: vault wiped ({})", path.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// vault
+// ---------------------------------------------------------------------------
+
+fn cmd_vault(cli: &Globals, cmd: VaultCmd) -> Result<(), Error> {
+    let path = vault_file(cli);
+    match cmd {
+        VaultCmd::Status => {
+            let status = vault::vault_status(&path)?;
+            if !status.exists {
+                println!("vault: {} (not created yet)", path.display());
+            } else if status.encrypted {
+                println!("vault: {}", path.display());
+                println!("  encrypted: yes (AES-256-GCM, PBKDF2-HMAC-SHA256, {} iterations)", status.iterations);
+                println!("  snapshot: {} bytes; file: {} bytes", status.snapshot_size, status.file_size);
+            } else {
+                println!("vault: {}", path.display());
+                println!("  encrypted: no (development mode)");
+                println!("  snapshot: {} bytes; file: {} bytes", status.snapshot_size, status.file_size);
+                println!("  hint: set LIBREPASS_PASSPHRASE for new vaults, or run `librepass vault encrypt`");
+            }
+        }
+        VaultCmd::Encrypt => {
+            let status = vault::vault_status(&path)?;
+            if !status.exists {
+                return Err(Error::InvalidInput(
+                    "no vault exists yet; run a command with LIBREPASS_PASSPHRASE set instead".into(),
+                ));
+            }
+            if status.encrypted {
+                return Err(Error::InvalidInput(
+                    "vault is already encrypted (the passphrase is fixed at creation)".into(),
+                ));
+            }
+            let passphrase = match &cli.passphrase {
+                Some(pw) => pw.clone(),
+                None if std::io::stdin().is_terminal() => {
+                    let first = rpassword::prompt_password("New vault passphrase: ")?;
+                    let second = rpassword::prompt_password("Confirm passphrase: ")?;
+                    if first != second {
+                        return Err(Error::InvalidInput("passphrases do not match".into()));
+                    }
+                    first
+                }
+                None => {
+                    return Err(Error::InvalidInput(
+                        "a passphrase is required (set LIBREPASS_PASSPHRASE or pass --passphrase)".into(),
+                    ));
+                }
+            };
+            if passphrase.is_empty() {
+                return Err(Error::InvalidInput("passphrase must not be empty".into()));
+            }
+            let mut storage = FileStorage::open(&path, None)?;
+            storage.encrypt_with_passphrase(&passphrase)?;
+            println!("vault encrypted: {} (PBKDF2-HMAC-SHA256, {DEFAULT_ITERATIONS} iterations, AES-256-GCM)", path.display());
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// WebAuthn simulation
+// ---------------------------------------------------------------------------
+
+fn cmd_register(cli: &Globals, args: RegisterArgs) -> Result<(), Error> {
+    let path = vault_file(cli);
+    let passphrase = resolve_passphrase(cli)?;
+    maybe_notice_plaintext(&path, passphrase.as_deref())?;
+    let mut device = build_device(&path, passphrase.as_deref(), args.presence)?;
+
+    let mut opts = RegistrationOptions::new(args.rp_id, args.user_id.into_bytes());
+    if let Some(name) = args.rp_name {
+        opts.rp_name = name;
+    }
+    if let Some(name) = args.user_name {
+        opts.user_name = name;
+    }
+    if let Some(display) = args.user_display_name {
+        opts.user_display_name = display;
+    }
+    if let Some(origin) = args.origin {
+        opts.origin = origin;
+    }
+    opts.challenge = decode_challenge(args.challenge)?;
+    opts.resident = !args.non_resident;
+    opts.cred_protect = args.cred_protect;
+
+    let registration = webauthn::register(&mut device, &opts)?;
+    print_json(&registration.to_json_value(), args.compact)
+}
+
+fn cmd_login(cli: &Globals, args: LoginArgs) -> Result<(), Error> {
+    let path = vault_file(cli);
+    let passphrase = resolve_passphrase(cli)?;
+    let mut device = build_device(&path, passphrase.as_deref(), args.presence)?;
+
+    let mut opts = AssertionOptions::new(args.rp_id);
+    if let Some(origin) = args.origin {
+        opts.origin = origin;
+    }
+    opts.challenge = decode_challenge(args.challenge)?;
+    if !args.credential_ids.is_empty() {
+        let mut ids = Vec::with_capacity(args.credential_ids.len());
+        for raw in &args.credential_ids {
+            ids.push(decode_id(raw).map_err(Error::InvalidInput)?);
+        }
+        opts.allow_credentials = Some(ids);
+    }
+
+    let assertion = webauthn::login(&mut device, &opts)?;
+    print_json(&assertion.to_json_value(), args.compact)
+}
+
+fn json_b64_field(obj: &serde_json::Value, field: &str) -> Result<Vec<u8>, Error> {
+    let raw = obj
+        .get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Error::InvalidInput(format!("assertion JSON missing response.{field}")))?;
+    b64url_decode(raw).map_err(|e| Error::InvalidInput(format!("response.{field} is not base64url: {e}")))
+}
+
+fn cmd_verify_assertion(args: VerifyArgs) -> Result<(), Error> {
+    let bytes = std::fs::read(&args.assertion)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let response = value
+        .get("response")
+        .ok_or_else(|| Error::InvalidInput("assertion JSON has no response object".into()))?;
+    let client_data_json = json_b64_field(response, "clientDataJSON")?;
+    let authenticator_data = json_b64_field(response, "authenticatorData")?;
+    let signature = json_b64_field(response, "signature")?;
+    let cose_key = b64url_decode(&args.cose_key)
+        .map_err(|e| Error::InvalidInput(format!("invalid --cose-key: {e}")))?;
+
+    let verified = webauthn::verify_assertion(
+        &args.rp_id,
+        &client_data_json,
+        &authenticator_data,
+        &signature,
+        &cose_key,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&verified)?);
+    Ok(())
+}
+
+fn cmd_demo() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let path = config::vault_path(dir.path());
+    let mut device = Device::open(&path, None, PresenceMode::Auto)?;
+    println!("== librepass demo (temporary vault: {}) ==", path.display());
+
+    let info = DeviceInfo::parse(&device.get_info()?)?;
+    println!(
+        "1. getInfo: versions=[{}] aaguid={} maxMsgSize={}",
+        info.versions.join(", "),
+        info.aaguid_ascii().unwrap_or_else(|| info.aaguid.clone()),
+        info.max_msg_size
+    );
+
+    let mut reg_opts = RegistrationOptions::new("example.com", b"demo-user-1".to_vec());
+    reg_opts.user_name = "demo".into();
+    reg_opts.user_display_name = "LibrePass Demo".into();
+    let registration = webauthn::register(&mut device, &reg_opts)?;
+    println!(
+        "2. makeCredential: rp=example.com credentialId={} ({} bytes) fmt={}",
+        b64url_encode(&registration.credential_id),
+        registration.credential_id.len(),
+        registration.fmt
+    );
+
+    let login_opts = AssertionOptions::new("example.com");
+    let assertion = webauthn::login(&mut device, &login_opts)?;
+    println!(
+        "3. getAssertion: credentialId={} signCount={} userHandle={:?}",
+        b64url_encode(&assertion.credential_id),
+        assertion.sign_count,
+        assertion.user_handle.as_deref().map(String::from_utf8_lossy)
+    );
+
+    let verified = webauthn::verify_assertion(
+        "example.com",
+        &assertion.client_data_json,
+        &assertion.authenticator_data,
+        &assertion.signature,
+        &registration.public_key_cose,
+    )?;
+    println!(
+        "4. verify: ES256 assertion signature OK (UP={}, UV={}, signCount={})",
+        verified.user_present, verified.user_verified, verified.sign_count
+    );
+
+    let state = device.engine().state();
+    let resident = state.creds[..state.cred_count].iter().filter(|c| c.is_resident()).count();
+    println!(
+        "5. stored credentials: {resident} resident / {} total (vault: {} bytes)",
+        state.cred_count,
+        dir.path().join(config::VAULT_FILE_NAME).metadata().map(|m| m.len()).unwrap_or(0)
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// run / doctor
+// ---------------------------------------------------------------------------
+
+fn cmd_run(cli: &Globals, args: RunArgs) -> Result<(), Error> {
+    let path = vault_file(cli);
+    let passphrase = resolve_passphrase(cli)?;
+    maybe_notice_plaintext(&path, passphrase.as_deref())?;
+    let mode = args.presence.to_mode();
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&shutdown);
+        ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
+            .map_err(|e| Error::Protocol(format!("cannot install Ctrl-C handler: {e}")))?;
+    }
+
+    let mut device = Device::open(&path, passphrase.as_deref(), mode)?;
+    if mode == PresenceMode::Interactive {
+        spawn_stdin_presence(device.platform().signal());
+    }
+
+    match args.transport {
+        TransportArg::Tcp => {
+            let listener = tcp::bind(&args.listen)?;
+            let local = listener.local_addr()?;
+            println!(
+                "librepass daemon ready: CTAPHID over tcp://{local} (64-byte report frames), presence={:?}",
+                mode
+            );
+            let device = Arc::new(Mutex::new(device));
+            tcp::serve(device, listener, shutdown)?;
+            println!("librepass daemon stopped");
+        }
+        TransportArg::Hid => {
+            let mut hid_device = hid::open().map_err(|e| {
+                Error::Unsupported(format!(
+                    "virtual HID unavailable: {e}\nHint: use `librepass run --transport tcp --listen 127.0.0.1:3210` \
+                     on this platform, or the `register`/`login` simulation commands."
+                ))
+            })?;
+            println!(
+                "librepass daemon ready: virtual FIDO HID device ({}), presence={:?}; Ctrl-C to stop",
+                hid_device.backend_name(),
+                mode
+            );
+            hid::run(&mut device, &mut *hid_device, &shutdown)?;
+            println!("librepass daemon stopped");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_doctor(cli: &Globals) -> Result<(), Error> {
+    let dir = data_dir(cli);
+    let path = config::vault_path(&dir);
+
+    println!("LibrePass doctor");
+    println!("  platform: {} ({})", config::platform_name(), std::env::consts::ARCH);
+    println!("  data dir: {}", dir.display());
+
+    let writable = match std::fs::create_dir_all(&dir) {
+        Ok(()) => {
+            let probe = dir.join(".librepass-doctor-probe");
+            let ok = std::fs::write(&probe, b"ok").is_ok() && std::fs::remove_file(&probe).is_ok();
+            ok
+        }
+        Err(_) => false,
+    };
+    println!("  data dir writable: {}", if writable { "yes" } else { "NO" });
+
+    match vault::vault_status(&path) {
+        Ok(status) if !status.exists => println!("  vault: {} (not created yet)", path.display()),
+        Ok(status) if status.encrypted => println!(
+            "  vault: {} (encrypted, {} iterations, {} bytes)",
+            path.display(),
+            status.iterations,
+            status.file_size
+        ),
+        Ok(status) => println!("  vault: {} (unencrypted, {} bytes)", path.display(), status.file_size),
+        Err(e) => println!("  vault: {} (unreadable: {e})", path.display()),
+    }
+
+    match hid::probe() {
+        Ok(name) => println!("  virtual HID: working — {name}"),
+        Err(reason) => println!("  virtual HID: unavailable — {reason}"),
+    }
+    println!("  tcp transport: available (librepass run --transport tcp)");
+
+    // Opening a plaintext vault proves the storage layer works end-to-end.
+    let passphrase = resolve_passphrase(cli)?;
+    match build_device(&path, passphrase.as_deref(), PresenceArg::Auto) {
+        Ok(mut device) => {
+            let info = DeviceInfo::parse(&device.get_info()?)?;
+            let state = device.engine().state();
+            println!(
+                "  protocol stack: OK — getInfo versions=[{}], {} credential(s) stored",
+                info.versions.join(", "),
+                state.cred_count
+            );
+        }
+        Err(e) => println!("  protocol stack: FAILED — {e}"),
+    }
+    Ok(())
+}

@@ -1,0 +1,23 @@
+[package]
+name = "librepass-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for the LibrePass software passkey simulator"
+
+[[bin]]
+name = "librepass"
+path = "src/main.rs"
+
+[dependencies]
+librepass-core.workspace = true
+librekey-core.workspace = true
+
+base64.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+hex.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

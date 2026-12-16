@@ -1,0 +1,381 @@
+//! WebAuthn simulation tests: register → login → verify, persistence across
+//! device restarts, credProtect / non-resident semantics, presence policies
+//! and capacity limits.
+
+use std::time::Duration;
+
+use librepass_core::device::Device;
+use librepass_core::error::{DeviceError, Error};
+use librepass_core::info::DeviceInfo;
+use librepass_core::platform::PresenceMode;
+use librepass_core::webauthn::{
+    login, parse_attestation_object, parse_cose_es256_key, register, verify_assertion,
+    AssertionOptions, RegistrationOptions,
+};
+use librepass_core::{b64url_decode, b64url_encode};
+
+fn ctap_code(err: Error) -> Option<u8> {
+    match err {
+        Error::Device(DeviceError::Ctap { code, .. }) => Some(code),
+        _ => None,
+    }
+}
+
+fn demo_device() -> (tempfile::TempDir, Device) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.dat");
+    let device = Device::open(&path, None, PresenceMode::Auto).unwrap();
+    (dir, device)
+}
+
+fn reg(device: &mut Device, rp_id: &str, user_id: &str) -> librepass_core::webauthn::Registration {
+    let mut opts = RegistrationOptions::new(rp_id, user_id);
+    opts.rp_name = "Example RP".into();
+    opts.user_name = format!("{user_id}@example.com");
+    opts.user_display_name = "Alice Example".into();
+    register(device, &opts).expect("register")
+}
+
+#[test]
+fn register_login_verify_roundtrip() {
+    let (_dir, mut device) = demo_device();
+    let registration = reg(&mut device, "example.com", "alice-1");
+
+    // Attestation object structure.
+    let parsed = parse_attestation_object(&registration.attestation_object).unwrap();
+    assert_eq!(parsed.fmt, "none");
+    assert_eq!(registration.fmt, "none");
+    assert_eq!(parsed.credential_id.len(), 32);
+    assert_eq!(parsed.credential_id, registration.credential_id);
+    assert_eq!(parsed.sign_count, 0);
+    assert_eq!(parsed.flags & 0x01, 0x01, "UP flag set");
+    assert_eq!(parsed.flags & 0x40, 0x40, "AT flag set");
+    assert_eq!(parsed.flags & 0x04, 0, "UV flag clear (no PIN)");
+    let (x, y) = parse_cose_es256_key(&registration.public_key_cose).unwrap();
+    assert_eq!((parsed.x, parsed.y), (x, y));
+    assert_eq!(
+        parsed.rp_id_hash,
+        librekey_core::crypto::sha256(b"example.com")
+    );
+
+    // Discoverable login: no allowList, user handle returned.
+    let first = login(&mut device, &AssertionOptions::new("example.com")).expect("login");
+    assert_eq!(first.credential_id, registration.credential_id);
+    assert_eq!(first.user_handle.as_deref(), Some(b"alice-1".as_slice()));
+    assert_eq!(first.user_name.as_deref(), Some("alice-1@example.com"));
+    assert_eq!(first.user_display_name.as_deref(), Some("Alice Example"));
+    assert_eq!(first.sign_count, 1);
+
+    let verified = verify_assertion(
+        "example.com",
+        &first.client_data_json,
+        &first.authenticator_data,
+        &first.signature,
+        &registration.public_key_cose,
+    )
+    .expect("assertion verifies");
+    assert!(verified.user_present);
+    assert!(!verified.user_verified);
+    assert_eq!(verified.sign_count, 1);
+    assert_eq!(verified.rp_id_hash, hex::encode(librekey_core::crypto::sha256(b"example.com")));
+
+    // Second login with allowCredentials: sign counter increments.
+    let mut opts = AssertionOptions::new("example.com");
+    opts.allow_credentials = Some(vec![registration.credential_id.clone()]);
+    let second = login(&mut device, &opts).expect("login with allowList");
+    assert_eq!(second.sign_count, 2);
+    let verified2 = verify_assertion(
+        "example.com",
+        &second.client_data_json,
+        &second.authenticator_data,
+        &second.signature,
+        &registration.public_key_cose,
+    )
+    .expect("second assertion verifies");
+    assert_eq!(verified2.sign_count, 2);
+
+    // Verification failures: wrong RP, tampered signature, wrong key.
+    assert!(verify_assertion(
+        "evil.example",
+        &second.client_data_json,
+        &second.authenticator_data,
+        &second.signature,
+        &registration.public_key_cose,
+    )
+    .is_err());
+    let mut bad_sig = second.signature.clone();
+    bad_sig[10] ^= 0xFF;
+    assert!(verify_assertion(
+        "example.com",
+        &second.client_data_json,
+        &second.authenticator_data,
+        &bad_sig,
+        &registration.public_key_cose,
+    )
+    .is_err());
+    let mut wrong_cose = registration.public_key_cose.clone();
+    // Flip a byte inside the x coordinate (near the end of the COSE map).
+    let n = wrong_cose.len();
+    wrong_cose[n - 5] ^= 0x01;
+    assert!(verify_assertion(
+        "example.com",
+        &second.client_data_json,
+        &second.authenticator_data,
+        &second.signature,
+        &wrong_cose,
+    )
+    .is_err());
+}
+
+#[test]
+fn browser_shaped_json_matches_verification() {
+    let (_dir, mut device) = demo_device();
+
+    let mut reg_opts = RegistrationOptions::new("example.com", "bob-42");
+    reg_opts.challenge = vec![0xAA; 32];
+    let registration = register(&mut device, &reg_opts).unwrap();
+    let reg_json = registration.to_json_value();
+    assert_eq!(reg_json["type"], "public-key");
+    assert_eq!(reg_json["authenticatorAttachment"], "cross-platform");
+    let id = reg_json["id"].as_str().unwrap();
+    assert_eq!(id, reg_json["rawId"].as_str().unwrap());
+    assert_eq!(id, b64url_encode(&registration.credential_id));
+    let response = &reg_json["response"];
+    let client_data = b64url_decode(response["clientDataJSON"].as_str().unwrap()).unwrap();
+    let attestation = b64url_decode(response["attestationObject"].as_str().unwrap()).unwrap();
+    assert_eq!(attestation, registration.attestation_object);
+    let client: serde_json::Value = serde_json::from_slice(&client_data).unwrap();
+    assert_eq!(client["type"], "webauthn.create");
+    assert_eq!(client["challenge"], b64url_encode(&[0xAA; 32]));
+    assert_eq!(client["origin"], "https://example.com");
+    assert_eq!(client["crossOrigin"], false);
+    assert_eq!(response["transports"][0], "usb");
+    let cose = b64url_decode(reg_json["publicKeyCose"].as_str().unwrap()).unwrap();
+    assert_eq!(cose, registration.public_key_cose);
+
+    let assertion = login(&mut device, &AssertionOptions::new("example.com")).unwrap();
+    let a_json = assertion.to_json_value();
+    assert_eq!(a_json["id"], id);
+    let a_resp = &a_json["response"];
+    let cdj = b64url_decode(a_resp["clientDataJSON"].as_str().unwrap()).unwrap();
+    let auth_data = b64url_decode(a_resp["authenticatorData"].as_str().unwrap()).unwrap();
+    let signature = b64url_decode(a_resp["signature"].as_str().unwrap()).unwrap();
+    let user_handle = b64url_decode(a_resp["userHandle"].as_str().unwrap()).unwrap();
+    assert_eq!(user_handle, b"bob-42");
+    let client: serde_json::Value = serde_json::from_slice(&cdj).unwrap();
+    assert_eq!(client["type"], "webauthn.get");
+    verify_assertion("example.com", &cdj, &auth_data, &signature, &cose).expect("json assertion verifies");
+}
+
+#[test]
+fn credentials_persist_across_device_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.dat");
+
+    let registration = {
+        let mut device = Device::open(&path, Some("pw"), PresenceMode::Auto).unwrap();
+        reg(&mut device, "example.com", "alice-1")
+    };
+
+    // Fresh process / fresh Device: state is reloaded from the vault.
+    let mut device = Device::open(&path, Some("pw"), PresenceMode::Auto).unwrap();
+    let assertion = login(&mut device, &AssertionOptions::new("example.com")).expect("login after restart");
+    assert_eq!(assertion.credential_id, registration.credential_id);
+    assert_eq!(assertion.sign_count, 1);
+    verify_assertion(
+        "example.com",
+        &assertion.client_data_json,
+        &assertion.authenticator_data,
+        &assertion.signature,
+        &registration.public_key_cose,
+    )
+    .unwrap();
+
+    // And a third open continues the sign counter.
+    drop(device);
+    let mut device = Device::open(&path, Some("pw"), PresenceMode::Auto).unwrap();
+    let assertion = login(&mut device, &AssertionOptions::new("example.com")).unwrap();
+    assert_eq!(assertion.sign_count, 2);
+}
+
+#[test]
+fn exclude_list_prevents_duplicate_registration() {
+    let (_dir, mut device) = demo_device();
+    let registration = reg(&mut device, "example.com", "alice-1");
+
+    let mut opts = RegistrationOptions::new("example.com", "alice-1");
+    opts.exclude_credentials = vec![registration.credential_id.clone()];
+    let err = register(&mut device, &opts).unwrap_err();
+    assert_eq!(ctap_code(err), Some(0x19), "CTAP2_ERR_CREDENTIAL_EXCLUDED");
+
+    // A different RP is not affected by the excludeList entry.
+    let opts = RegistrationOptions::new("other.example", "alice-1");
+    assert!(register(&mut device, &opts).is_ok());
+}
+
+#[test]
+fn non_resident_credentials_require_allow_list() {
+    let (_dir, mut device) = demo_device();
+    let mut opts = RegistrationOptions::new("example.com", "non-resident-1");
+    opts.resident = false;
+    let registration = register(&mut device, &opts).unwrap();
+
+    // Discoverable flow cannot find it.
+    let err = login(&mut device, &AssertionOptions::new("example.com")).unwrap_err();
+    assert_eq!(ctap_code(err), Some(0x2E), "CTAP2_ERR_NO_CREDENTIALS");
+
+    // allowList flow works and verifies.
+    let mut login_opts = AssertionOptions::new("example.com");
+    login_opts.allow_credentials = Some(vec![registration.credential_id.clone()]);
+    let assertion = login(&mut device, &login_opts).unwrap();
+    assert_eq!(assertion.credential_id, registration.credential_id);
+    verify_assertion(
+        "example.com",
+        &assertion.client_data_json,
+        &assertion.authenticator_data,
+        &assertion.signature,
+        &registration.public_key_cose,
+    )
+    .unwrap();
+}
+
+#[test]
+fn cred_protect_levels_are_enforced() {
+    let (_dir, mut device) = demo_device();
+
+    // Level 2: credential may only be used with an allowList.
+    let mut opts = RegistrationOptions::new("protected.example", "user-2");
+    opts.cred_protect = Some(2);
+    let level2 = register(&mut device, &opts).unwrap();
+
+    let err = login(&mut device, &AssertionOptions::new("protected.example")).unwrap_err();
+    assert_eq!(ctap_code(err), Some(0x2E), "level 2 hidden from discoverable login");
+
+    let mut allow = AssertionOptions::new("protected.example");
+    allow.allow_credentials = Some(vec![level2.credential_id.clone()]);
+    assert!(login(&mut device, &allow).is_ok());
+
+    // Level 3: requires user verification, which the clientPIN-less simulator
+    // cannot provide, so even allowList logins are refused with PIN_REQUIRED.
+    let mut opts = RegistrationOptions::new("protected3.example", "user-3");
+    opts.cred_protect = Some(3);
+    let level3 = register(&mut device, &opts).unwrap();
+    let mut allow = AssertionOptions::new("protected3.example");
+    allow.allow_credentials = Some(vec![level3.credential_id]);
+    let err = login(&mut device, &allow).unwrap_err();
+    assert_eq!(ctap_code(err), Some(0x36), "CTAP2_ERR_PIN_REQUIRED");
+}
+
+#[test]
+fn presence_policy_deny_refuses_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.dat");
+    let mut device = Device::open(&path, None, PresenceMode::Deny).unwrap();
+
+    let err = register(&mut device, &RegistrationOptions::new("example.com", "alice-1")).unwrap_err();
+    let code = ctap_code(err).expect("CTAP error from deny policy");
+    assert!(
+        code == 0x27 || code == 0x2F,
+        "expected OPERATION_DENIED or USER_ACTION_TIMEOUT, got 0x{code:02x}"
+    );
+    // Nothing was stored: a fresh device sees an empty credential store.
+    drop(device);
+
+    let mut device = Device::open(&path, None, PresenceMode::Auto).unwrap();
+    let err = login(&mut device, &AssertionOptions::new("example.com")).unwrap_err();
+    assert_eq!(ctap_code(err), Some(0x2E));
+}
+
+#[test]
+fn interactive_presence_can_approve_and_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.dat");
+
+    // Approve from a helper thread once the core reports it is waiting.
+    let mut device = Device::open(&path, None, PresenceMode::Interactive).unwrap();
+    let signal = device.platform().signal();
+    let approver = std::thread::spawn(move || {
+        for _ in 0..2000 {
+            if signal.is_waiting() {
+                assert!(!signal.request_text().is_empty(), "request describes the operation");
+                assert!(signal.request_text().contains("example.com"));
+                signal.approve();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("device never asked for confirmation");
+    });
+    let registration = register(&mut device, &RegistrationOptions::new("example.com", "alice-1"))
+        .expect("approved registration");
+    approver.join().unwrap();
+
+    // Cancel the login: the operation is aborted with KEEPALIVE_CANCEL.
+    let signal = device.platform().signal();
+    let canceller = std::thread::spawn(move || {
+        for _ in 0..2000 {
+            if signal.is_waiting() {
+                signal.cancel();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("device never asked for confirmation");
+    });
+    let err = login(&mut device, &AssertionOptions::new("example.com")).unwrap_err();
+    canceller.join().unwrap();
+    assert_eq!(ctap_code(err), Some(0x2D), "CTAP2_ERR_KEEPALIVE_CANCEL");
+
+    // The credential itself is intact.
+    let signal = device.platform().signal();
+    let approver = std::thread::spawn(move || {
+        for _ in 0..2000 {
+            if signal.is_waiting() {
+                signal.approve();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("device never asked for confirmation");
+    });
+    let assertion = login(&mut device, &AssertionOptions::new("example.com")).expect("approved login");
+    approver.join().unwrap();
+    assert_eq!(assertion.credential_id, registration.credential_id);
+}
+
+#[test]
+fn resident_credential_store_is_bounded() {
+    let (_dir, mut device) = demo_device();
+    let mut ids = Vec::new();
+    for i in 0..16 {
+        let r = register(&mut device, &RegistrationOptions::new("example.com", format!("user-{i}"))).unwrap();
+        ids.push(r.credential_id);
+    }
+    let err = register(&mut device, &RegistrationOptions::new("example.com", "one-too-many")).unwrap_err();
+    assert_eq!(ctap_code(err), Some(0x28), "CTAP2_ERR_KEY_STORE_FULL");
+
+    // Still usable after the failure.
+    let assertion = login(&mut device, &AssertionOptions::new("example.com")).unwrap();
+    assert!(ids.contains(&assertion.credential_id));
+}
+
+#[test]
+fn get_info_reports_expected_capabilities() {
+    let (_dir, mut device) = demo_device();
+    let raw = device.get_info().expect("getInfo");
+    let info = DeviceInfo::parse(&raw).expect("parse getInfo");
+    assert!(info.versions.iter().any(|v| v == "FIDO_2_0"));
+    assert!(info.extensions.iter().any(|e| e == "credProtect"));
+    assert_eq!(info.aaguid_ascii().as_deref(), Some("librekey passkey"));
+    assert_eq!(info.options.get("rk"), Some(&true));
+    assert_eq!(info.options.get("up"), Some(&true));
+    assert_eq!(info.options.get("plat"), Some(&false));
+    assert_eq!(info.max_msg_size, 1024);
+    assert!(info.pin_uv_auth_protocols.contains(&1) || info.pin_uv_auth_protocols.contains(&2));
+    assert!(info.algorithms.iter().any(|a| a.contains("ES256")));
+    assert_eq!(info.remaining_discoverable_credentials, 16);
+
+    // The JSON serialization of DeviceInfo is stable and parseable.
+    let json = serde_json::to_value(&info).unwrap();
+    assert_eq!(json["versions"][0], "FIDO_2_0");
+}

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/librepass-core", "crates/librepass-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+librekey-core = { path = "../librekey/crates/librekey-core" }
+librepass-core = { path = "crates/librepass-core" }
+
+aes-gcm = "0.10.3"
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive", "env"] }
+ctrlc = "3.5"
+getrandom = "0.3"
+hex = "0.4"
+libc = "0.2"
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+zeroize = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
