@@ -207,7 +207,10 @@ using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
     name, UV toggle, Register / Sign in / Change PIN), a **WebAuthn result**
     card (credential / public key / flags / clientData summary / challenge and
     the RP verification verdict), a **Passkeys in vault** list with a
-    per-passkey remove action, and an activity log.
+    per-passkey remove action, and an activity log. The console column is a
+    `overflow_y_scrollbar()` area (gpui-component `ScrollableElement`,
+    `ScrollbarMode::Always`, dark theme), so cards keep their natural height
+    and nothing is clipped when the window is short.
   - A 16 ms background timer pumps `SimEvent`s / board snapshots into the view
     (`spawn_ui_pump`) so LED blinking, toasts and log updates animate without
     user input.

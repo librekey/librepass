@@ -5,6 +5,8 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+use gpui_kit::component::scroll::ScrollbarMode;
+use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
@@ -62,6 +64,10 @@ fn main() {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        // Dark component theme + always-visible scrollbars (the console is a
+        // vertical scroll area; its scrollbar matches the dark UI).
+        Theme::change(ThemeMode::Dark, None, cx);
+        Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,

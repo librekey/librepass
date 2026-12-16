@@ -170,7 +170,12 @@ The window has two halves:
     this session, user name, credential ID prefix, resident flag, credProtect
     level, sign count) with a per-row **remove** action that deletes the
     passkey from the vault and persists it.
-  - **Activity log** — timestamped record of every operation and error code.
+  - **Activity log** — timestamped record of every operation and error code
+    (newest first, up to 40 entries).
+  - The whole console column is a vertical scroll area with an
+    always-visible scrollbar (mouse wheel or drag the thumb), so every card,
+    passkey row and log entry stays reachable when the window is short or the
+    content grows.
 
 Keypad controls (same on hardware and simulator):
 

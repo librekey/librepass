@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, FocusHandle, Focusable, FontWeight, KeyDownEvent,
@@ -530,18 +531,24 @@ impl SimView {
 
     // ---- rendering: console -----------------------------------------------
 
-    fn render_console(&self, cx: &mut Context<Self>) -> Div {
+    fn render_console(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // The whole console is one vertical scroll area with a visible
+        // scrollbar: cards keep their natural height, so nothing is clipped
+        // when the window is short or the log / passkey list grows.
         div()
             .flex()
             .flex_col()
             .flex_1()
             .h_full()
+            .min_h(px(0.))
             .gap(px(10.))
             .p(px(22.))
             .bg(rgb(0x0f141c))
             .border_1()
             .border_color(rgb(0x1c2432))
             .rounded(px(18.))
+            .overflow_y_scrollbar()
+            .id("console-scroll")
             .child(self.render_console_header())
             .child(self.render_status_chips())
             .child(self.render_ceremony_card(cx))
@@ -1142,7 +1149,7 @@ impl SimView {
 
     fn render_log(&self) -> Div {
         let mut list = div().flex().flex_col().gap(px(4.));
-        for entry in self.log.iter().rev().take(8) {
+        for entry in self.log.iter().rev().take(40) {
             let color = match entry.level {
                 LogLevel::Info => rgb(0x9aa8bc),
                 LogLevel::Ok => rgb(OK),
@@ -1175,15 +1182,13 @@ impl SimView {
         div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h(px(0.))
+            .flex_none()
             .gap(px(8.))
             .p(px(14.))
             .rounded(px(12.))
             .bg(rgb(0x0c1118))
             .border_1()
             .border_color(rgb(0x1d2634))
-            .overflow_hidden()
             .child(
                 div()
                     .flex()
@@ -1199,7 +1204,7 @@ impl SimView {
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child(format!("{} event(s)", self.log.len())),
+                            .child(format!("{} event(s) · newest first", self.log.len())),
                     ),
             )
             .child(list)
