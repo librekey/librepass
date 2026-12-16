@@ -15,6 +15,7 @@
 //! platform's `poll_user`. Events (log lines, status snapshots) travel over
 //! an mpsc channel.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -22,7 +23,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use librepass_core::webauthn::{self, AssertionOptions, RegistrationOptions};
+use librekey_core::cbor::Writer;
+use librekey_core::crypto;
+use librekey_core::state::State;
+use librepass_core::webauthn::{
+    self, Assertion, AssertionOptions, RegistrationOptions, verify_assertion,
+};
 use librepass_core::{Device, Error, FileStorage};
 
 use crate::board::display::DisplayBuffer;
@@ -38,11 +44,95 @@ pub enum LogLevel {
     Err,
 }
 
+/// Which WebAuthn ceremony a result belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CeremonyKind {
+    Register,
+    SignIn,
+}
+
+/// Registration outcome shown in the relying-party console.
+#[derive(Debug, Clone)]
+pub struct RegistrationOutcome {
+    pub rp_id: String,
+    pub user_name: String,
+    /// 32-byte credential ID.
+    pub credential_id: Vec<u8>,
+    /// COSE-encoded ES256 credential public key.
+    pub public_key_cose: Vec<u8>,
+    pub sign_count: u32,
+    /// Attestation statement format (`none` for LibreKey/LibrePass).
+    pub fmt: String,
+    /// AAGUID in hex (32 chars).
+    pub aaguid: String,
+    /// authenticatorData flags: `0x01` UP, `0x04` UV, `0x40` AT.
+    pub flags: u8,
+    /// `SHA-256(rpId)` in hex.
+    pub rp_id_hash: String,
+    /// Decoded `clientDataJSON` (`{"type":"webauthn.create",...}`).
+    pub client_data_json: String,
+    /// `origin` from `clientDataJSON` (e.g. `https://example.com`).
+    pub origin: String,
+    /// `challenge` from `clientDataJSON` (base64url).
+    pub challenge: String,
+}
+
+/// Outcome of RP-side assertion verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedInfo {
+    pub user_present: bool,
+    pub user_verified: bool,
+    pub sign_count: u32,
+    pub rp_id_hash: String,
+}
+
+/// Assertion outcome shown in the relying-party console.
+#[derive(Debug, Clone)]
+pub struct AssertionOutcome {
+    pub rp_id: String,
+    pub user_name: Option<String>,
+    pub credential_id: Vec<u8>,
+    pub sign_count: u32,
+    /// authenticatorData flags: `0x01` UP, `0x04` UV.
+    pub flags: u8,
+    pub signature_len: usize,
+    /// Decoded `clientDataJSON` (`{"type":"webauthn.get",...}`).
+    pub client_data_json: String,
+    /// `origin` from `clientDataJSON` (e.g. `https://example.com`).
+    pub origin: String,
+    /// `challenge` from `clientDataJSON` (base64url).
+    pub challenge: String,
+    /// Result of [`verify_assertion`] with the credential's public key.
+    pub verified: Result<VerifiedInfo, String>,
+}
+
+/// Outcome of the last WebAuthn ceremony (the relying-party view).
+#[derive(Debug, Clone)]
+pub enum CeremonyResult {
+    Registered(RegistrationOutcome),
+    SignedIn(AssertionOutcome),
+    Failed { kind: CeremonyKind, message: String },
+}
+
+/// One passkey stored in the vault, for the console list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRow {
+    pub credential_id: Vec<u8>,
+    /// RP ID when known in this session, otherwise `rp#<hash8>`.
+    pub rp_id: String,
+    pub user_name: String,
+    pub resident: bool,
+    pub cred_protect: u8,
+    pub sign_count: u32,
+}
+
 /// Events sent from the device thread to the UI.
 #[derive(Debug)]
 pub enum SimEvent {
     Log(LogLevel, String),
     Status(SimStatus),
+    /// A WebAuthn ceremony finished (or failed): the RP-side result.
+    Ceremony(CeremonyResult),
 }
 
 /// Vault / authenticator summary shown in the console panel.
@@ -53,18 +143,43 @@ pub struct SimStatus {
     pub pin_set: bool,
     pub uv_internal: bool,
     pub pin_retries: u8,
+    /// Passkeys in the vault (newest last).
+    pub credentials: Vec<CredentialRow>,
 }
 
 impl SimStatus {
-    fn from_device(device: &Device<SimPlatform>) -> Self {
+    fn from_device(device: &Device<SimPlatform>, rp_names: &HashMap<[u8; 32], String>) -> Self {
         let state = device.engine().state();
         let creds = &state.creds[..state.cred_count.min(state.creds.len())];
+        let credentials: Vec<CredentialRow> = creds
+            .iter()
+            .map(|c| {
+                let rp_id = rp_names
+                    .get(&c.rp_id_hash)
+                    .cloned()
+                    .unwrap_or_else(|| format!("rp#{}", hex::encode(&c.rp_id_hash[..4])));
+                let user_name = if !c.user_name().is_empty() {
+                    String::from_utf8_lossy(c.user_name()).into_owned()
+                } else {
+                    String::from_utf8_lossy(c.user_id()).into_owned()
+                };
+                CredentialRow {
+                    credential_id: c.cred_id.to_vec(),
+                    rp_id,
+                    user_name,
+                    resident: c.is_resident(),
+                    cred_protect: c.cred_protect(),
+                    sign_count: c.sign_count,
+                }
+            })
+            .collect();
         Self {
             cred_count: state.cred_count,
             resident_count: creds.iter().filter(|c| c.is_resident()).count(),
             pin_set: state.pin_set,
             uv_internal: state.uv_internal(),
             pin_retries: state.pin_retries,
+            credentials,
         }
     }
 }
@@ -102,6 +217,9 @@ enum SimCommand {
         require_uv: bool,
     },
     StartChangePin,
+    RemoveCredential {
+        credential_id: Vec<u8>,
+    },
 }
 
 /// UI-side handle of the simulated device.
@@ -149,13 +267,83 @@ fn start_change_pin(device: &mut Device<SimPlatform>, tx: &Sender<SimEvent>) {
     }
 }
 
-fn run_command(device: &mut Device<SimPlatform>, cmd: SimCommand, tx: &Sender<SimEvent>) {
+/// Extract a string field from the compact `clientDataJSON` we just produced.
+fn json_string_field<'a>(json: &'a str, key: &str) -> &'a str {
+    let needle = format!("\"{key}\":\"");
+    match json.find(&needle) {
+        Some(pos) => {
+            let rest = &json[pos + needle.len()..];
+            rest.find('"').map(|end| &rest[..end]).unwrap_or("")
+        }
+        None => "",
+    }
+}
+
+/// Encode an ES256 (EC2 / P-256 / SHA-256) public key as a COSE_Key map.
+fn encode_es256_cose(x: &[u8; 32], y: &[u8; 32]) -> Result<Vec<u8>, Error> {
+    let mut buf = [0u8; 96];
+    let mut w = Writer::new(&mut buf);
+    let encoded = (|| -> Result<(), librekey_core::cbor::Error> {
+        w.map(5)?;
+        w.int(1)?;
+        w.int(2)?; // kty = EC2
+        w.int(3)?;
+        w.int(-7)?; // alg = ES256
+        w.int(-1)?;
+        w.int(1)?; // crv = P-256
+        w.int(-2)?;
+        w.bytes(x)?;
+        w.int(-3)?;
+        w.bytes(y)?;
+        Ok(())
+    })();
+    encoded.map_err(|e| Error::Protocol(format!("CBOR encode failed: {e:?}")))?;
+    let n = w.len();
+    Ok(buf[..n].to_vec())
+}
+
+/// Play the relying party: look the credential up in the vault, rebuild its
+/// COSE public key from the stored P-256 scalar and verify the assertion
+/// (`rpIdHash`, UP flag and the ES256 signature over `authData || SHA-256(clientDataJSON)`).
+fn verify_login(state: &State, rp_id: &str, a: &Assertion) -> Result<VerifiedInfo, String> {
+    let index = state
+        .find_by_cred_id(&a.credential_id)
+        .ok_or_else(|| "credential not found in the vault".to_string())?;
+    let cred = &state.creds[index];
+    let (x, y) = crypto::public_key_xy(&cred.private_key)
+        .map_err(|e| format!("public key derivation failed: {e:?}"))?;
+    let cose = encode_es256_cose(&x, &y).map_err(|e| e.to_string())?;
+    let verified = verify_assertion(
+        rp_id,
+        &a.client_data_json,
+        &a.authenticator_data,
+        &a.signature,
+        &cose,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(VerifiedInfo {
+        user_present: verified.user_present,
+        user_verified: verified.user_verified,
+        sign_count: verified.sign_count,
+        rp_id_hash: verified.rp_id_hash,
+    })
+}
+
+fn run_command(
+    device: &mut Device<SimPlatform>,
+    cmd: SimCommand,
+    rp_names: &mut HashMap<[u8; 32], String>,
+    tx: &Sender<SimEvent>,
+) {
     match cmd {
         SimCommand::Register {
             rp,
             user,
             require_uv,
         } => {
+            rp_names
+                .entry(crypto::sha256(rp.as_bytes()))
+                .or_insert_with(|| rp.clone());
             log(
                 tx,
                 LogLevel::Info,
@@ -173,19 +361,52 @@ fn run_command(device: &mut Device<SimPlatform>, cmd: SimCommand, tx: &Sender<Si
             opts.user_display_name = user.clone();
             opts.user_verification = require_uv;
             match webauthn::register(device, &opts) {
-                Ok(reg) => log(
-                    tx,
-                    LogLevel::Ok,
-                    format!(
-                        "Passkey created for {rp} · user {user} · cred {}… · signCount {}",
-                        short_id(&reg.credential_id),
-                        reg.sign_count
-                    ),
-                ),
-                Err(e) => log(tx, LogLevel::Err, format!("Registration failed: {e}")),
+                Ok(reg) => {
+                    log(
+                        tx,
+                        LogLevel::Ok,
+                        format!(
+                            "Passkey created for {rp} · user {user} · cred {}… · signCount {}",
+                            short_id(&reg.credential_id),
+                            reg.sign_count
+                        ),
+                    );
+                    let parsed = webauthn::parse_attestation_object(&reg.attestation_object).ok();
+                    let client_data = String::from_utf8_lossy(&reg.client_data_json).into_owned();
+                    let origin = json_string_field(&client_data, "origin").to_string();
+                    let challenge = json_string_field(&client_data, "challenge").to_string();
+                    let outcome = RegistrationOutcome {
+                        rp_id: rp.clone(),
+                        user_name: user.clone(),
+                        credential_id: reg.credential_id.clone(),
+                        public_key_cose: reg.public_key_cose.clone(),
+                        sign_count: reg.sign_count,
+                        fmt: reg.fmt.clone(),
+                        aaguid: parsed
+                            .as_ref()
+                            .map(|p| hex::encode(p.aaguid))
+                            .unwrap_or_default(),
+                        flags: parsed.as_ref().map(|p| p.flags).unwrap_or(0),
+                        rp_id_hash: hex::encode(reg.rp_id_hash),
+                        client_data_json: client_data,
+                        origin,
+                        challenge,
+                    };
+                    let _ = tx.send(SimEvent::Ceremony(CeremonyResult::Registered(outcome)));
+                }
+                Err(e) => {
+                    log(tx, LogLevel::Err, format!("Registration failed: {e}"));
+                    let _ = tx.send(SimEvent::Ceremony(CeremonyResult::Failed {
+                        kind: CeremonyKind::Register,
+                        message: e.to_string(),
+                    }));
+                }
             }
         }
         SimCommand::SignIn { rp, require_uv } => {
+            rp_names
+                .entry(crypto::sha256(rp.as_bytes()))
+                .or_insert_with(|| rp.clone());
             log(
                 tx,
                 LogLevel::Info,
@@ -206,29 +427,104 @@ fn run_command(device: &mut Device<SimPlatform>, cmd: SimCommand, tx: &Sender<Si
                         .user_name
                         .clone()
                         .unwrap_or_else(|| "(resident)".to_string());
+                    let verified = verify_login(device.engine().state(), &rp, &a);
+                    let verify_note = match &verified {
+                        Ok(v) => format!(
+                            " · RP verified ✓ (signature, rpIdHash, UP={}{}, signCount {})",
+                            v.user_present,
+                            if v.user_verified { ", UV" } else { "" },
+                            v.sign_count
+                        ),
+                        Err(e) => format!(" · RP verification failed: {e}"),
+                    };
                     log(
                         tx,
-                        LogLevel::Ok,
+                        if verified.is_ok() {
+                            LogLevel::Ok
+                        } else {
+                            LogLevel::Err
+                        },
                         format!(
-                            "Signed in to {rp} · user {user} · cred {}… · signCount {}",
+                            "Signed in to {rp} · user {user} · cred {}… · signCount {}{verify_note}",
                             short_id(&a.credential_id),
                             a.sign_count
                         ),
                     );
+                    let client_data = String::from_utf8_lossy(&a.client_data_json).into_owned();
+                    let origin = json_string_field(&client_data, "origin").to_string();
+                    let challenge = json_string_field(&client_data, "challenge").to_string();
+                    let outcome = AssertionOutcome {
+                        rp_id: rp.clone(),
+                        user_name: a.user_name.clone(),
+                        credential_id: a.credential_id.clone(),
+                        sign_count: a.sign_count,
+                        flags: a.authenticator_data.get(32).copied().unwrap_or(0),
+                        signature_len: a.signature.len(),
+                        client_data_json: client_data,
+                        origin,
+                        challenge,
+                        verified,
+                    };
+                    let _ = tx.send(SimEvent::Ceremony(CeremonyResult::SignedIn(outcome)));
                 }
-                Err(e) => log(tx, LogLevel::Err, format!("Sign-in failed: {e}")),
+                Err(e) => {
+                    log(tx, LogLevel::Err, format!("Sign-in failed: {e}"));
+                    let _ = tx.send(SimEvent::Ceremony(CeremonyResult::Failed {
+                        kind: CeremonyKind::SignIn,
+                        message: e.to_string(),
+                    }));
+                }
             }
         }
         SimCommand::StartChangePin => start_change_pin(device, tx),
+        SimCommand::RemoveCredential { credential_id } => {
+            let removed = {
+                let state = device.engine_mut().state_mut();
+                match state.find_by_cred_id(&credential_id) {
+                    Some(index) => {
+                        let c = state.creds[index];
+                        let user = if !c.user_name().is_empty() {
+                            String::from_utf8_lossy(c.user_name()).into_owned()
+                        } else {
+                            String::from_utf8_lossy(c.user_id()).into_owned()
+                        };
+                        let id = c.cred_id.to_vec();
+                        state.remove_credential(index);
+                        Some((user, id))
+                    }
+                    None => None,
+                }
+            };
+            match removed {
+                Some((user, id)) => match device.engine_mut().commit_state() {
+                    Ok(()) => log(
+                        tx,
+                        LogLevel::Ok,
+                        format!("Passkey removed · user {user} · cred {}…", short_id(&id)),
+                    ),
+                    Err(e) => log(
+                        tx,
+                        LogLevel::Err,
+                        format!("Remove failed: cannot save vault ({e:?})"),
+                    ),
+                },
+                None => log(
+                    tx,
+                    LogLevel::Err,
+                    "Remove failed: no such credential in the vault",
+                ),
+            }
+        }
     }
 }
 
 fn publish_status(
     device: &Device<SimPlatform>,
+    rp_names: &HashMap<[u8; 32], String>,
     last: &mut Option<SimStatus>,
     tx: &Sender<SimEvent>,
 ) {
-    let status = SimStatus::from_device(device);
+    let status = SimStatus::from_device(device, rp_names);
     if last.as_ref() != Some(&status) {
         let _ = tx.send(SimEvent::Status(status.clone()));
         *last = Some(status);
@@ -241,6 +537,7 @@ fn device_loop(
     tx: Sender<SimEvent>,
 ) {
     let mut last_status: Option<SimStatus> = None;
+    let mut rp_names: HashMap<[u8; 32], String> = HashMap::new();
     loop {
         // 1. Run queued operations (each blocks until the user answers or it
         //    completes; prompts are driven through the platform's shared keys).
@@ -248,8 +545,8 @@ fn device_loop(
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
                     let mut dev = lock_device(&device);
-                    run_command(&mut dev, cmd, &tx);
-                    publish_status(&dev, &mut last_status, &tx);
+                    run_command(&mut dev, cmd, &mut rp_names, &tx);
+                    publish_status(&dev, &rp_names, &mut last_status, &tx);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
@@ -286,7 +583,7 @@ fn device_loop(
             _ => {}
         }
 
-        publish_status(&dev, &mut last_status, &tx);
+        publish_status(&dev, &rp_names, &mut last_status, &tx);
         drop(dev);
         thread::sleep(Duration::from_millis(4));
     }
@@ -316,8 +613,8 @@ impl Sim {
         // Initial status snapshot for the console panel.
         {
             let dev = lock_device(&device);
-            let _ = events_tx.send(SimEvent::Status(SimStatus::from_device(&dev)));
-            let st = SimStatus::from_device(&dev);
+            let st = SimStatus::from_device(&dev, &HashMap::new());
+            let _ = events_tx.send(SimEvent::Status(st.clone()));
             let _ = events_tx.send(SimEvent::Log(
                 LogLevel::Info,
                 format!(
@@ -435,6 +732,13 @@ impl Sim {
         let _ = self.cmd_tx.send(SimCommand::StartChangePin);
     }
 
+    /// Delete one passkey from the vault (RP-side "remove passkey").
+    pub fn remove_credential(&self, credential_id: &[u8]) {
+        let _ = self.cmd_tx.send(SimCommand::RemoveCredential {
+            credential_id: credential_id.to_vec(),
+        });
+    }
+
     // ---- state observation -----------------------------------------------
 
     pub fn snapshot(&self) -> BoardSnapshot {
@@ -463,6 +767,25 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_fields_are_extracted() {
+        let json = r#"{"type":"webauthn.get","challenge":"abc123","origin":"https://example.com","crossOrigin":false}"#;
+        assert_eq!(json_string_field(json, "origin"), "https://example.com");
+        assert_eq!(json_string_field(json, "challenge"), "abc123");
+        assert_eq!(json_string_field(json, "type"), "webauthn.get");
+        assert_eq!(json_string_field(json, "missing"), "");
+    }
+
+    #[test]
+    fn es256_cose_round_trips() {
+        let x = [0x11u8; 32];
+        let y = [0x22u8; 32];
+        let cose = encode_es256_cose(&x, &y).unwrap();
+        let (px, py) = webauthn::parse_cose_es256_key(&cose).unwrap();
+        assert_eq!(px, x);
+        assert_eq!(py, y);
+    }
 
     #[test]
     fn short_id_truncates() {

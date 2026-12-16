@@ -152,10 +152,25 @@ The window has two halves:
   fast blink), and a 4×3 keypad. Keys can be clicked with the mouse or typed
   on the computer keyboard; holding a key fills a progress bar and becomes a
   long press at 700 ms.
-- **Simulator console** — live authenticator status (credentials, PIN set,
-  retries, UV mode, current on-screen state), a WebAuthn ceremony form
-  (RP ID, user name, "Require user verification" toggle, **Register passkey**,
-  **Sign in**, **Change PIN**) and an activity log of every operation.
+- **Simulator console** (the relying-party / browser side of WebAuthn):
+  - **Status chips** — vault, credential count, PIN (set + retries), UV mode,
+    current on-screen state.
+  - **WebAuthn ceremony form** — RP ID, user name, *Require user verification*
+    toggle, **Register passkey**, **Sign in**, **Change PIN**.
+  - **WebAuthn result** — what the RP received and verified:
+    - *registration*: `credentialId`, COSE `publicKeyCose`, `authData` flags
+      (UP / UV / AT, signCount, attestation `fmt`), `rpIdHash`,
+      `clientDataJSON` summary (type + origin) and the fresh `challenge`;
+    - *assertion*: `credentialId`, user, `authData` flags, `clientDataJSON`
+      summary + `challenge`, and the **RP verification** (`verify_assertion`:
+      ES256 signature, `rpIdHash`, UP/UV flags, signCount) shown as
+      `VERIFIED · UV ✓` / `VERIFIED · no UV` / `INVALID ✗`; failures show up as
+      `FAILED ✗` with the CTAP error text.
+  - **Passkeys in vault** — the stored credentials (RP ID resolved when used in
+    this session, user name, credential ID prefix, resident flag, credProtect
+    level, sign count) with a per-row **remove** action that deletes the
+    passkey from the vault and persists it.
+  - **Activity log** — timestamped record of every operation and error code.
 
 Keypad controls (same on hardware and simulator):
 

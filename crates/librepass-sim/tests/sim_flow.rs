@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use librekey_core::platform::PinPurpose;
 use librepass_sim::board::{Key, ScreenState};
-use librepass_sim::sim::{LogLevel, Sim, SimConfig, SimEvent, SimStatus};
+use librepass_sim::sim::{
+    CeremonyKind, CeremonyResult, LogLevel, Sim, SimConfig, SimEvent, SimStatus,
+};
 
 fn spawn_sim(dir: &tempfile::TempDir) -> Sim {
     let vault = dir.path().join("vault.dat");
@@ -48,6 +50,23 @@ fn wait_log(
                 }
             }
             Some(SimEvent::Status(st)) => status = Some(st),
+            Some(_) => {}
+            None => {}
+        }
+    }
+}
+
+/// Consume events until a WebAuthn ceremony result arrives.
+fn wait_ceremony(sim: &Sim, timeout: Duration) -> Option<CeremonyResult> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        match sim.recv_event_timeout(left.min(Duration::from_millis(100))) {
+            Some(SimEvent::Ceremony(c)) => return Some(c),
+            Some(_) => {}
             None => {}
         }
     }
@@ -348,4 +367,142 @@ fn tcp_bridge_answers_ctaphid_init_and_get_info() {
     }
     assert_eq!(resp[4], 0x90);
     assert_eq!(resp[7], 0x00, "CTAP2_OK");
+}
+
+/// The relying-party view of the ceremonies: registration carries a usable
+/// COSE public key, assertions verify against it, the status list shows the
+/// passkey, and removing it updates the vault and blocks later sign-in.
+#[test]
+fn ceremony_results_verify_and_passkeys_can_be_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sim = spawn_sim(&tmp);
+
+    // --- registration with UV on a fresh vault ------------------------------
+    provision_pin_and_register(&sim, "example.com", "alice", "1234");
+    let reg = match wait_ceremony(&sim, Duration::from_secs(2)).expect("registration ceremony") {
+        CeremonyResult::Registered(o) => o,
+        other => panic!("expected registration outcome, got {other:?}"),
+    };
+    assert_eq!(reg.rp_id, "example.com");
+    assert_eq!(reg.user_name, "alice");
+    assert_eq!(reg.credential_id.len(), 32);
+    assert_eq!(reg.fmt, "none");
+    assert_eq!(reg.flags & 0x01, 0x01, "UP flag set");
+    assert_eq!(reg.flags & 0x04, 0x04, "UV flag set (PIN was entered)");
+    assert_eq!(reg.flags & 0x40, 0x40, "AT flag set");
+    let (x, y) =
+        librepass_core::webauthn::parse_cose_es256_key(&reg.public_key_cose).expect("COSE key");
+    assert_eq!(x.len(), 32);
+    assert_eq!(y.len(), 32);
+    assert_eq!(
+        reg.rp_id_hash,
+        hex::encode(librekey_core::crypto::sha256(b"example.com"))
+    );
+    assert!(reg.aaguid.len() == 32, "aaguid hex: {}", reg.aaguid);
+    assert!(
+        reg.client_data_json.contains("\"webauthn.create\""),
+        "{}",
+        reg.client_data_json
+    );
+    assert_eq!(reg.origin, "https://example.com");
+    assert!(!reg.challenge.is_empty() && reg.challenge.len() >= 40);
+    assert!(
+        reg.client_data_json
+            .contains(&format!("\"challenge\":\"{}\"", reg.challenge)),
+        "{}",
+        reg.client_data_json
+    );
+
+    // --- sign in without UV: touch only, then the RP verifies the assertion --
+    sim.sign_in("example.com", false);
+    assert!(
+        wait_state(&sim, Duration::from_secs(5), |s| is_touch(s, "Sign in?")),
+        "expected Sign in touch prompt, state = {:?}",
+        sim.state()
+    );
+    sim.tap(Key::KHash);
+    let (level, text, _) =
+        wait_log(&sim, Duration::from_secs(5), "Signed in to example.com").expect("login log");
+    assert_eq!(level, LogLevel::Ok, "unexpected log: {text}");
+    assert!(
+        text.contains("RP verified"),
+        "log missing verification: {text}"
+    );
+
+    let assertion = match wait_ceremony(&sim, Duration::from_secs(2)).expect("assertion ceremony") {
+        CeremonyResult::SignedIn(o) => o,
+        other => panic!("expected assertion outcome, got {other:?}"),
+    };
+    assert_eq!(assertion.rp_id, "example.com");
+    assert_eq!(assertion.user_name.as_deref(), Some("alice"));
+    assert_eq!(assertion.credential_id, reg.credential_id);
+    assert!(assertion.signature_len > 60, "ES256 DER signature");
+    assert_eq!(assertion.flags & 0x01, 0x01, "UP flag set");
+    assert_eq!(assertion.flags & 0x04, 0x00, "no UV requested");
+    let v = assertion.verified.as_ref().expect("RP verification");
+    assert!(v.user_present);
+    assert!(!v.user_verified);
+    assert_eq!(v.sign_count, assertion.sign_count);
+    assert_eq!(v.rp_id_hash, reg.rp_id_hash);
+    assert_eq!(assertion.origin, "https://example.com");
+    assert!(!assertion.challenge.is_empty());
+    assert_ne!(
+        assertion.challenge, reg.challenge,
+        "each ceremony uses a fresh challenge"
+    );
+    assert!(
+        assertion.client_data_json.contains("\"webauthn.get\""),
+        "{}",
+        assertion.client_data_json
+    );
+
+    // --- status carries the passkey list (RP ID resolved in this session) ----
+    let status = loop {
+        match sim.recv_event_timeout(Duration::from_secs(2)) {
+            Some(SimEvent::Status(st)) if st.cred_count == 1 && !st.credentials.is_empty() => {
+                break st;
+            }
+            Some(_) => continue,
+            None => panic!("no status with credentials"),
+        }
+    };
+    assert_eq!(status.credentials.len(), 1);
+    assert_eq!(status.credentials[0].rp_id, "example.com");
+    assert_eq!(status.credentials[0].user_name, "alice");
+    assert!(status.credentials[0].resident);
+    assert_eq!(status.credentials[0].cred_protect, 1);
+    assert_eq!(status.credentials[0].credential_id, reg.credential_id);
+
+    // --- remove the passkey --------------------------------------------------
+    sim.remove_credential(&reg.credential_id);
+    let (level, text, _) =
+        wait_log(&sim, Duration::from_secs(5), "Passkey removed").expect("remove log");
+    assert_eq!(level, LogLevel::Ok, "{text}");
+    let status = loop {
+        match sim.recv_event_timeout(Duration::from_secs(2)) {
+            Some(SimEvent::Status(st)) if st.cred_count == 0 => break st,
+            Some(_) => continue,
+            None => panic!("no status after removal"),
+        }
+    };
+    assert!(status.credentials.is_empty());
+
+    // Removing an unknown credential is reported, not silently ignored.
+    sim.remove_credential(&[0x99; 32]);
+    let (level, _, _) =
+        wait_log(&sim, Duration::from_secs(5), "Remove failed").expect("remove err");
+    assert_eq!(level, LogLevel::Err);
+
+    // --- a failed ceremony is reported as CeremonyResult::Failed ------------
+    sim.sign_in("example.com", false);
+    let (level, _, _) =
+        wait_log(&sim, Duration::from_secs(5), "Sign-in failed").expect("failed login log");
+    assert_eq!(level, LogLevel::Err);
+    match wait_ceremony(&sim, Duration::from_secs(2)).expect("failed ceremony") {
+        CeremonyResult::Failed { kind, message } => {
+            assert_eq!(kind, CeremonyKind::SignIn);
+            assert!(!message.is_empty());
+        }
+        other => panic!("expected failure outcome, got {other:?}"),
+    }
 }

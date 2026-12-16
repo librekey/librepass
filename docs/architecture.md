@@ -163,14 +163,32 @@ using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
 - **`sim`** — `Sim` is the UI-side handle to a background **device thread**:
   - owns `Device<SimPlatform>` (vault opened synchronously in `Sim::spawn`,
     so passphrase errors surface before the window opens);
-  - executes commands from the UI (`Register`, `SignIn`, `StartChangePin`)
-    through `librepass_core::webauthn::{register, login}` and
-    `Authenticator::start_change_pin`;
+  - executes commands from the UI (`Register`, `SignIn`, `StartChangePin`,
+    `RemoveCredential`) through `librepass_core::webauthn::{register, login}`,
+    `Authenticator::start_change_pin` and `State::remove_credential` +
+    `commit_state`;
+  - plays the **relying party** too: after every ceremony it emits
+    `SimEvent::Ceremony(CeremonyResult)` with the RP-side view used by the
+    console —
+    - `Registered(RegistrationOutcome)`: `credentialId`, COSE `publicKeyCose`,
+      `authData` flags (UP/UV/AT), `fmt`, AAGUID, `rpIdHash`, decoded
+      `clientDataJSON` plus its `origin` and `challenge`;
+    - `SignedIn(AssertionOutcome)`: `credentialId`, user, flags, signature
+      length, `clientDataJSON`/`origin`/`challenge`, and the result of
+      `verify_assertion` (`VerifiedInfo { user_present, user_verified,
+      sign_count, rp_id_hash }` or the failure text). The credential public key
+      is rebuilt as a COSE_Key from the stored P-256 scalar
+      (`crypto::public_key_xy`) and checked against the assertion;
+    - `Failed { kind, message }` for refused/failed ceremonies;
+  - keeps `SimStatus { cred_count, resident_count, pin_set, uv_internal,
+    pin_retries, credentials }` up to date; `credentials` lists each stored
+    passkey (RP ID resolved from a session map `SHA-256(rpId) → rpId`, falling
+    back to `rp#<hash8>`, since the vault only stores the RP hash);
   - calls `Device::poll` every 4 ms, runs the idle-time board poll, drains the
-    change-PIN result and menu actions, and reports `SimEvent::Log` and
-    `SimEvent::Status` back to the UI;
+    change-PIN result and menu actions, and reports `SimEvent::Log`,
+    `SimEvent::Status` and `SimEvent::Ceremony` back to the UI;
   - exposes deterministic test helpers (`key_down/key_up`, `tap`, `hold`,
-    `type_keys`, `snapshot`, `recv_event_timeout`).
+    `type_keys`, `remove_credential`, `snapshot`, `recv_event_timeout`).
   - **Onboard PIN**: when `SimConfig::onboard_pin` is set (the default) and the
     vault has no PIN, `spawn` switches `uv_mode` to internal, so `uv: true`
     registrations go through `SetFirst` → `ConfirmNew` → touch confirm and
@@ -186,7 +204,10 @@ using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
     `*`/Backspace, `#`/Enter/Shift+3); the held-key progress bar becomes a long
     press at 700 ms.
   - **Simulator console**: status chips, WebAuthn ceremony form (RP ID, user
-    name, UV toggle, Register / Sign in / Change PIN), and an activity log.
+    name, UV toggle, Register / Sign in / Change PIN), a **WebAuthn result**
+    card (credential / public key / flags / clientData summary / challenge and
+    the RP verification verdict), a **Passkeys in vault** list with a
+    per-passkey remove action, and an activity log.
   - A 16 ms background timer pumps `SimEvent`s / board snapshots into the view
     (`spawn_ui_pump`) so LED blinking, toasts and log updates animate without
     user input.

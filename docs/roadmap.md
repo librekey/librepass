@@ -10,12 +10,18 @@
     framebuffer, LED, on-screen menu (`Change PIN`, `About`), toasts;
   - `Sim` device thread driving `Device<SimPlatform>` from the UI: register,
     sign in, change PIN, live status and activity log;
+  - relying-party view in the console: registration result (credential ID,
+    COSE public key, authData flags, clientData summary, challenge), assertion
+    result verified by the RP with `verify_assertion` (ES256 signature,
+    rpIdHash, UP/UV, signCount), passkey list from the vault with remove;
   - onboard PIN (`uv`) provisioning and verification through the keypad
     (`SetFirst` → `ConfirmNew` → touch, `Verify` → touch, retries shown on
     screen, change PIN from the menu);
   - optional CTAPHID-over-TCP bridge for the simulated device;
-  - tests: 23 board/controller unit tests + 3 keypad-driven integration flows
-    (including a raw `INIT` + `getInfo` round-trip through the bridge).
+  - tests: 25 board/controller unit tests + 4 keypad-driven integration flows
+    (PIN provisioning + registration, sign-in/change-PIN/deny, ceremony
+    results with RP verification and passkey removal, and a raw `INIT` +
+    `getInfo` round-trip through the bridge).
 - Encrypted vault: AES-256-GCM, PBKDF2-HMAC-SHA256 (100 000 iterations),
   AAD-authenticated header, fresh nonce per commit, atomic tmp→fsync→rename,
   `0600` on Unix, wipe on reset, plaintext→encrypted upgrade.

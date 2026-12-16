@@ -12,8 +12,13 @@ use gpui_kit::{
     rgb, size,
 };
 
+use librepass_core::b64url_encode;
+
 use crate::board::{DisplayBuffer, Key, LONG_PRESS_MS, ScreenState};
-use crate::sim::{LogLevel, Sim, SimEvent, SimStatus};
+use crate::sim::{
+    AssertionOutcome, CeremonyKind, CeremonyResult, LogLevel, RegistrationOutcome, Sim, SimEvent,
+    SimStatus,
+};
 
 // ---- palette -----------------------------------------------------------------
 
@@ -157,6 +162,7 @@ pub struct SimView {
     field_focus: Option<Field>,
     require_uv: bool,
     status: SimStatus,
+    result: Option<CeremonyResult>,
     log: VecDeque<LogEntry>,
 }
 
@@ -185,6 +191,7 @@ impl SimView {
             field_focus: None,
             require_uv: true,
             status: SimStatus::default(),
+            result: None,
             log: VecDeque::new(),
         };
         view.ingest();
@@ -207,6 +214,10 @@ impl SimView {
                         self.status = status;
                         dirty = true;
                     }
+                }
+                SimEvent::Ceremony(result) => {
+                    self.result = Some(result);
+                    dirty = true;
                 }
             }
         }
@@ -525,7 +536,7 @@ impl SimView {
             .flex_col()
             .flex_1()
             .h_full()
-            .gap(px(14.))
+            .gap(px(10.))
             .p(px(22.))
             .bg(rgb(0x0f141c))
             .border_1()
@@ -534,6 +545,8 @@ impl SimView {
             .child(self.render_console_header())
             .child(self.render_status_chips())
             .child(self.render_ceremony_card(cx))
+            .child(self.render_result())
+            .child(self.render_passkeys(cx))
             .child(self.render_log())
             .child(
                 div()
@@ -541,6 +554,323 @@ impl SimView {
                     .text_color(rgb(DIM))
                     .child("Keyboard: 1–9 · 0 · * (Shift+8) · # (Shift+3 / Enter) · Backspace = * · click or hold key caps for long-press"),
             )
+    }
+
+    /// Card container shared by the result / passkey list panels.
+    fn card(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(rgb(0x131923))
+            .border_1()
+            .border_color(rgb(0x222c3b))
+    }
+
+    fn pill(&self, text: impl Into<SharedString>, fg: u32, bg: u32, border: u32) -> Div {
+        div()
+            .flex_none()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(999.))
+            .bg(rgb(bg))
+            .border_1()
+            .border_color(rgb(border))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(fg))
+            .child(text.into())
+    }
+
+    /// Label/value row: fixed-width muted label, truncated value.
+    fn kv_row(
+        &self,
+        label: &'static str,
+        value: impl Into<SharedString>,
+        color: u32,
+        mono: bool,
+    ) -> Div {
+        let mut val = div()
+            .flex_1()
+            .min_w(px(0.))
+            .truncate()
+            .text_xs()
+            .text_color(rgb(color))
+            .child(value.into());
+        if mono {
+            val = val.font_family(mono_font());
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(104.))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(label),
+            )
+            .child(val)
+    }
+
+    fn flag_mark(&self, set: bool) -> &'static str {
+        if set { "✓" } else { "–" }
+    }
+
+    fn render_registration(&self, o: &RegistrationOutcome) -> Div {
+        let auth_data = format!(
+            "UP {} · UV {} · AT {} · signCount {} · fmt {}",
+            self.flag_mark(o.flags & 0x01 != 0),
+            self.flag_mark(o.flags & 0x04 != 0),
+            self.flag_mark(o.flags & 0x40 != 0),
+            o.sign_count,
+            o.fmt
+        );
+        self.card()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("WebAuthn result · registration"),
+                    )
+                    .child(self.pill_user_verified(o.flags & 0x04 != 0)),
+            )
+            .child(self.kv_row(
+                "rp / user",
+                format!("{} · {}", o.rp_id, o.user_name),
+                TEXT,
+                false,
+            ))
+            .child(self.kv_row("credentialId", b64url_encode(&o.credential_id), TEXT, true))
+            .child(self.kv_row(
+                "publicKeyCose",
+                b64url_encode(&o.public_key_cose),
+                TEXT,
+                true,
+            ))
+            .child(self.kv_row("authData", auth_data, TEXT, false))
+            .child(self.kv_row("rpIdHash", o.rp_id_hash.clone(), MUTED, true))
+            .child(self.kv_row(
+                "clientData",
+                format!("webauthn.create · origin {}", o.origin),
+                MUTED,
+                false,
+            ))
+            .child(self.kv_row("challenge", o.challenge.clone(), MUTED, true))
+    }
+
+    fn pill_user_verified(&self, uv: bool) -> Div {
+        if uv {
+            self.pill("REGISTERED · UV ✓", 0x74e0a4, 0x13261f, 0x1f4a37)
+        } else {
+            self.pill("REGISTERED · touch", 0x9fd8f5, 0x122235, 0x1e3f57)
+        }
+    }
+
+    fn render_assertion(&self, o: &AssertionOutcome) -> Div {
+        let user = o
+            .user_name
+            .clone()
+            .unwrap_or_else(|| "(resident)".to_string());
+        let (pill, sig_color, sig_text) = match &o.verified {
+            Ok(v) => (
+                if v.user_verified {
+                    self.pill("VERIFIED · UV ✓", 0x74e0a4, 0x13261f, 0x1f4a37)
+                } else {
+                    self.pill("VERIFIED · no UV", 0xf2c46d, 0x2f2616, 0x57431f)
+                },
+                OK,
+                format!(
+                    "ES256 signature valid ({}-byte DER) · rpIdHash match · UP {} · UV {}",
+                    o.signature_len,
+                    self.flag_mark(v.user_present),
+                    self.flag_mark(v.user_verified)
+                ),
+            ),
+            Err(e) => (
+                self.pill("INVALID ✗", 0xff7b72, 0x37191b, 0x5c2a2d),
+                ERR,
+                format!("RP verification failed: {e}"),
+            ),
+        };
+        let auth_data = format!(
+            "UP {} · UV {} · signCount {}",
+            self.flag_mark(o.flags & 0x01 != 0),
+            self.flag_mark(o.flags & 0x04 != 0),
+            o.sign_count
+        );
+        self.card()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("WebAuthn result · assertion"),
+                    )
+                    .child(pill),
+            )
+            .child(self.kv_row("rp / user", format!("{} · {}", o.rp_id, user), TEXT, false))
+            .child(self.kv_row("credentialId", b64url_encode(&o.credential_id), TEXT, true))
+            .child(self.kv_row("RP verify", sig_text, sig_color, false))
+            .child(self.kv_row("authData", auth_data, TEXT, false))
+            .child(self.kv_row(
+                "clientData",
+                format!("webauthn.get · origin {}", o.origin),
+                MUTED,
+                false,
+            ))
+            .child(self.kv_row("challenge", o.challenge.clone(), MUTED, true))
+    }
+
+    fn render_result(&self) -> Div {
+        match &self.result {
+            Some(CeremonyResult::Registered(o)) => self.render_registration(o),
+            Some(CeremonyResult::SignedIn(o)) => self.render_assertion(o),
+            Some(CeremonyResult::Failed { kind, message }) => {
+                let what = match kind {
+                    CeremonyKind::Register => "registration",
+                    CeremonyKind::SignIn => "sign-in",
+                };
+                self.card()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("WebAuthn result"),
+                            )
+                            .child(self.pill("FAILED ✗", 0xff7b72, 0x37191b, 0x5c2a2d)),
+                    )
+                    .child(self.kv_row("ceremony", what, MUTED, false))
+                    .child(self.kv_row("error", message.clone(), ERR, false))
+            }
+            None => self.card().child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("WebAuthn result"),
+            ).child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("No ceremony yet — run Register passkey or Sign in. The credential, clientDataJSON and the relying-party verification result appear here."),
+            ),
+        }
+    }
+
+    fn render_passkeys(&self, cx: &mut Context<Self>) -> Div {
+        let creds = &self.status.credentials;
+        let mut card = self.card().child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Passkeys in vault"),
+                )
+                .child(div().text_xs().text_color(rgb(DIM)).child(format!(
+                    "{} total · {} resident",
+                    creds.len(),
+                    creds.iter().filter(|c| c.resident).count()
+                ))),
+        );
+        if creds.is_empty() {
+            return card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("No passkeys yet — Register passkey creates one."),
+            );
+        }
+        let mut list = div().flex().flex_col().gap(px(4.));
+        for (i, c) in creds.iter().rev().take(3).enumerate() {
+            let raw = b64url_encode(&c.credential_id);
+            let short_id = format!("{}…", &raw[..10.min(raw.len())]);
+            let meta = format!(
+                "{} · prot {} · signs {}",
+                if c.resident { "passkey" } else { "device" },
+                c.cred_protect,
+                c.sign_count
+            );
+            let id_for_click = c.credential_id.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(TEXT))
+                            .child(format!("{} · {}", c.rp_id, c.user_name)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(mono_font())
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(short_id),
+                    )
+                    .child(div().flex_none().text_xs().text_color(rgb(DIM)).child(meta))
+                    .child(
+                        div()
+                            .id(("passkey-rm", i))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(0x8a97ab))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(ERR)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(
+                                    move |this, _ev: &gpui_kit::MouseDownEvent, _window, cx| {
+                                        this.sim.remove_credential(&id_for_click);
+                                        cx.notify();
+                                    },
+                                ),
+                            )
+                            .child("remove"),
+                    ),
+            );
+        }
+        card = card.child(list);
+        if creds.len() > 3 {
+            card = card.child(div().text_xs().text_color(rgb(DIM)).child(format!(
+                "+{} more in vault (remove the newest to see older ones)",
+                creds.len() - 3
+            )));
+        }
+        card
     }
 
     fn render_console_header(&self) -> Div {
@@ -812,7 +1142,7 @@ impl SimView {
 
     fn render_log(&self) -> Div {
         let mut list = div().flex().flex_col().gap(px(4.));
-        for entry in self.log.iter().rev().take(11) {
+        for entry in self.log.iter().rev().take(8) {
             let color = match entry.level {
                 LogLevel::Info => rgb(0x9aa8bc),
                 LogLevel::Ok => rgb(OK),

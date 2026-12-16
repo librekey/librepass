@@ -65,14 +65,14 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1060.), px(700.)),
+                size(px(1140.), px(860.)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
                 title: Some("LibrePass Simulator".into()),
                 ..Default::default()
             }),
-            window_min_size: Some(size(px(900.), px(640.))),
+            window_min_size: Some(size(px(980.), px(760.))),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
