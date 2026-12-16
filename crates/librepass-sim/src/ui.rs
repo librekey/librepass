@@ -688,34 +688,48 @@ impl SimView {
     // ---- rendering: console -----------------------------------------------
 
     fn render_console(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // The whole console is one vertical scroll area with a visible
-        // scrollbar: cards keep their natural height, so nothing is clipped
-        // when the window is short or the log / passkey list grows.
+        // The right column adapts to the window: `flex_1` + `min_w(0)` lets
+        // it shrink horizontally (long ids/log lines truncate instead of
+        // pushing the layout wider), and the inner vertical scroll area fills
+        // the column so the cards keep their natural height and scroll when
+        // the window is short or the log / passkey list grows.
         div()
             .flex()
             .flex_col()
             .flex_1()
+            .min_w(px(0.))
             .h_full()
             .min_h(px(0.))
-            .gap(px(10.))
-            .p(px(22.))
             .bg(rgb(0x121821))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded(px(18.))
-            .overflow_y_scrollbar()
-            .id("console-scroll")
-            .child(self.render_console_header())
-            .child(self.render_status_chips())
-            .child(self.render_ceremony_card(cx))
-            .child(self.render_result())
-            .child(self.render_passkeys(cx))
-            .child(self.render_log())
+            .overflow_hidden()
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child("Keyboard: 1–9 · 0 · * (Shift+8) · # (Shift+3 / Enter) · Backspace = * · click or hold key caps for long-press"),
+                    .id("console-scroll")
+                    .size_full()
+                    .min_h(px(0.))
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .p(px(22.))
+                            .child(self.render_console_header())
+                            .child(self.render_status_chips())
+                            .child(self.render_ceremony_card(cx))
+                            .child(self.render_result())
+                            .child(self.render_passkeys(cx))
+                            .child(self.render_log())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child("Keyboard: 1–9 · 0 · * (Shift+8) · # (Shift+3 / Enter) · Backspace = * · click or hold key caps for long-press"),
+                            ),
+                    ),
             )
     }
 
@@ -1184,6 +1198,7 @@ impl SimView {
             .flex_col()
             .gap(px(4.))
             .flex_1()
+            .min_w(px(0.))
             .child(div().text_xs().text_color(rgb(MUTED)).child(label))
             .child(
                 div()
@@ -1200,6 +1215,7 @@ impl SimView {
                     .border_1()
                     .border_color(if focused { rgb(ACCENT) } else { rgb(0x273143) })
                     .cursor_pointer()
+                    .truncate()
                     .text_sm()
                     .text_color(if value.is_empty() && !focused {
                         rgb(0x4b586b)
@@ -1514,6 +1530,7 @@ impl Render for SimView {
             .flex_row()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
+            .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
