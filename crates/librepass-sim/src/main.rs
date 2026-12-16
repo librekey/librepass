@@ -41,6 +41,12 @@ struct Args {
     /// Also expose CTAPHID over TCP on this address (e.g. 127.0.0.1:3210)
     #[arg(long, value_name = "HOST:PORT")]
     tcp: Option<String>,
+
+    /// Expose the simulated passkey as a virtual FIDO HID device so browsers
+    /// (Chrome) can use it directly. Linux: `/dev/uhid` via uhid. macOS: needs
+    /// the `com.apple.developer.hid.virtual.device` entitlement.
+    #[arg(long)]
+    hid: bool,
 }
 
 fn main() {
@@ -52,6 +58,7 @@ fn main() {
     cfg.passphrase = args.passphrase;
     cfg.onboard_pin = !args.client_pin;
     cfg.tcp_addr = args.tcp;
+    cfg.hid = args.hid;
 
     let sim = match Sim::spawn(cfg) {
         Ok(sim) => sim,

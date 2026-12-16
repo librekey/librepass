@@ -194,6 +194,9 @@ pub struct SimConfig {
     pub onboard_pin: bool,
     /// Optional `host:port` for the CTAPHID-over-TCP bridge.
     pub tcp_addr: Option<String>,
+    /// Expose the simulated passkey as a virtual FIDO HID device (Linux
+    /// `/dev/uhid`; macOS needs the Apple virtual-HID entitlement).
+    pub hid: bool,
 }
 
 impl SimConfig {
@@ -203,6 +206,7 @@ impl SimConfig {
             passphrase: None,
             onboard_pin: true,
             tcp_addr: None,
+            hid: false,
         }
     }
 }
@@ -726,6 +730,45 @@ impl Sim {
                 LogLevel::Info,
                 format!("CTAPHID-over-TCP bridge listening on {local}"),
             ));
+        }
+
+        if cfg.hid {
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+            let dev = Arc::clone(&device);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let log_tx = events_tx.clone();
+            thread::Builder::new()
+                .name("librepass-sim-hid".into())
+                .spawn(move || {
+                    match librepass_core::transport::hid::serve(dev, shutdown, ready_tx) {
+                        Ok(()) => log(&log_tx, LogLevel::Info, "Virtual HID device closed"),
+                        Err(e) => log(
+                            &log_tx,
+                            LogLevel::Err,
+                            format!("Virtual HID device stopped: {e}"),
+                        ),
+                    }
+                })
+                .map_err(|e| Error::Protocol(format!("cannot spawn virtual HID thread: {e}")))?;
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(backend)) => log(
+                    &events_tx,
+                    LogLevel::Info,
+                    format!(
+                        "Virtual FIDO HID device exposed via {backend} — hosts now see “LibrePass Virtual Passkey”"
+                    ),
+                ),
+                Ok(Err(reason)) => {
+                    return Err(Error::Unsupported(format!(
+                        "virtual HID unavailable: {reason}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(Error::Protocol(
+                        "virtual HID device did not start within 5 seconds".into(),
+                    ));
+                }
+            }
         }
 
         thread::Builder::new()

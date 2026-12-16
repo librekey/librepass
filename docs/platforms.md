@@ -6,7 +6,7 @@ Only the virtual FIDO HID transport depends on OS support:
 
 | OS | Virtual HID backend | Status | Recommended path |
 |----|---------------------|--------|------------------|
-| Linux | `/dev/uhid` (kernel UHID) | **Works** with root or a udev rule | `librepass run --transport hid` |
+| Linux | `/dev/uhid` (kernel UHID) | **Works** with the udev rule in `packaging/linux/70-librepass.rules` (or root) | `librepass run --transport hid`, `librepass-sim --hid`, Chrome / libfido2 |
 | macOS | `IOHIDUserDevice` (IOKit) | Requires Apple-issued entitlement `com.apple.developer.hid.virtual.device`; fails with an explanatory error on unsigned builds | `--transport tcp` or CLI simulation; HID with entitlement (see below) |
 | Windows | none in user mode (VHF is kernel-mode, drivers must be signed) | **Unsupported** (explicit error) | `--transport tcp` or CLI simulation |
 
@@ -19,35 +19,93 @@ machine.
 `transport::hid::hid_linux` opens `/dev/uhid` and emits a `UHID_CREATE2` event
 describing a FIDO HID device:
 
-- name `LibrePass Virtual Passkey`, bus `BUS_USB`, VID `0x1209` (pid.codes),
-  PID `0x0003`;
+- name `LibrePass Virtual Passkey`, phys `librepass/uhid0`, uniq
+  `LibrePass-Virtual-Passkey`, bus `BUS_USB`, VID `0x1209` (pid.codes),
+  PID `0x0003`, version `1`;
 - report descriptor: usage page `0xF1D0` (FIDO Alliance), usage `0x01`,
   64-byte input + 64-byte output reports, no report IDs — the same descriptor
-  as the LibreKey hardware and standard FIDO keys;
-- host OUTPUT reports arrive as `UHID_OUTPUT` events, device replies are sent
-  as `UHID_INPUT2` events; `UHID_DESTROY` is emitted on shutdown.
+  as the LibreKey hardware and standard FIDO keys.
 
-All structures are `__packed__` and match `include/uapi/linux/uhid.h`.
+The binary event layout is isolated in `transport::hid::uhid_wire`, a pure
+codec with unit tests that runs on every host (so macOS CI covers it without
+a Linux kernel). All structures are `__packed__`, native endian and match
+`include/uapi/linux/uhid.h`:
+
+| Kernel event | Handling in LibrePass |
+|--------------|-----------------------|
+| `UHID_CREATE2` (11) | Written on open: name/phys/uniq + descriptor + IDs |
+| `UHID_OUTPUT` (6) | Only `rtype == UHID_OUTPUT_REPORT` is accepted; the report (clamped to `size`, 64 bytes) is handed to the CTAPHID stack |
+| `UHID_INPUT2` (12) | Replies to the host (`size` + 64-byte report) |
+| `UHID_GET_REPORT` (9) | Answered with `UHID_GET_REPORT_REPLY` (`err = EIO`, empty data) so `HIDIOCGFEATURE` never blocks in the kernel |
+| `UHID_SET_REPORT` (13) | Answered with `UHID_SET_REPORT_REPLY` (`err = EIO`) |
+| `UHID_START/STOP/OPEN/CLOSE` | Lifecycle notifications, skipped |
+| `UHID_DESTROY` (1) | Written on drop |
+
+Short reads from the kernel are zero-extended per the UHID ABI before
+decoding, and short writes are used for outgoing events (the kernel zero-fills
+the rest of the struct).
 
 ### Permissions
 
-`/dev/uhid` is normally root-only. Either run as root, or grant access with a
-udev rule:
+Two device nodes matter:
+
+1. `/dev/uhid` — the control node used to create/destroy the virtual device.
+   It is normally root-only.
+2. `/dev/hidraw*` — created by the kernel for each HID interface of the
+   virtual device (uevent `HID_NAME=LibrePass Virtual Passkey`). Chrome,
+   `libfido2` and other hosts must be able to open it.
+
+`packaging/linux/70-librepass.rules` grants the active desktop session
+(`uaccess`, plus `plugdev` for headless machines) access to both:
 
 ```sh
-# /etc/udev/rules.d/60-librepass-uhid.rules
-KERNEL=="uhid", TAG+="uaccess"
+just udev-install
+# or manually:
+sudo cp packaging/linux/70-librepass.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=misc --subsystem-match=hidraw
 ```
 
-then `udevadm control --reload-rules && udevadm trigger` and replug the
-session (or add your user to a group that can write `/dev/uhid`).
+On a desktop with systemd-logind, `TAG+="uaccess"` applies to the user with
+the active seat session — log out and back in (or re-plug the device) after
+installing the rule. Without logind, add your user to the `plugdev` group.
+If Chrome still cannot open the node, check `ls -l /dev/hidraw*` and
+`udevadm info -q all -n /dev/hidrawX`; as a broad fallback
+`SUBSYSTEM=="hidraw", TAG+="uaccess", MODE="0660", GROUP="plugdev"` covers
+all hidraw nodes.
 
-If `/dev/uhid` cannot be opened, `librepass run --transport hid` prints an
-error explaining that root or a udev rule is required.
+If `/dev/uhid` cannot be opened, `librepass run --transport hid` (and
+`librepass doctor`) prints the OS error together with this hint.
+
+### Using it with Chrome / libfido2
+
+1. Install the udev rule (above) and start one of:
+   - `just daemon-hid` → `librepass run --transport hid --presence ask`
+     (terminal daemon: Enter approves the touch prompt, the onboard PIN is
+     asked without echo); or
+   - `just sim-hid` → `librepass-sim --hid` (GPUI simulator: the virtual
+     device is exposed while the window is open, the on-screen keypad answers
+     touch and PIN prompts on the OLED).
+   `--hid` and `--tcp` may be combined; both transports then share the same
+   authenticator.
+2. Verify enumeration: `librepass doctor` reports `virtual HID: working —
+   linux-uhid`, and if `libfido2-tools` is installed, `fido2-token -L` lists
+   `LibrePass Virtual Passkey` (a `/dev/hidrawX` node appears as soon as the
+   device is created).
+3. In Chrome open a WebAuthn test site (for example
+   <https://webauthn.io>) and pick **Use a security key / external
+   authenticator**, then approve the touch prompt on the terminal/OLED and,
+   if the vault uses onboard PIN mode with UV, enter the PIN on the keypad or
+   terminal.
+4. If Chrome shows no device, open `chrome://device-log/` and filter for
+   `hid` / `fido`: permission errors mean the hidraw rule did not take effect;
+   snap/Flatpak builds of Chrome may need device access granted by their
+   sandbox (`flatpak override --device=all <app-id>` or equivalent).
 
 ### Notes
 
-- Requires kernel 4.5+ (`UHID_CREATE2` / `UHID_INPUT2`).
+- Requires kernel 4.5+ (`UHID_CREATE2` / `UHID_INPUT2`) and `CONFIG_UHID`
+  (most desktop kernels enable it).
 - The virtual device is visible to `libfido2`, Chromium and any CTAPHID host
   stack like a USB security key.
 
@@ -135,10 +193,17 @@ three OSes as the rest of the workspace:
 | Windows | `cargo check --target x86_64-pc-windows-msvc` passes on macOS when `llvm-rc` is on `PATH` (GPUI embeds a manifest resource); build natively on Windows | Windows GPUI backend (`gpui-platform-windows`) |
 | Linux | type-checked on a Linux host with the GPUI system dependencies (X11/Wayland, xkbcommon, Vulkan/GL headers) | `cargo check --target x86_64-unknown-linux-gnu` from macOS fails in `gpui-kit`'s native build scripts (no cross C compiler / system libraries) |
 
-The simulator does not need any of the virtual HID backends: it renders the
-token in its own window and optionally serves the device over the plain TCP
-CTAPHID bridge, which is platform-neutral. Input is handled by GPUI key events
-and mouse clicks, so the same code path works on all three platforms.
+The simulator renders the token in its own window and can expose the same
+live device to hosts in two ways:
+
+- `--tcp HOST:PORT` — the platform-neutral CTAPHID-over-TCP bridge;
+- `--hid` — the platform virtual FIDO HID device (`hid::serve`, sharing the
+  simulator's `Arc<Mutex<Device<SimPlatform>>>` with the UI thread). On Linux
+  this creates the `/dev/uhid` device described above so Chrome and libfido2
+  can use the simulated passkey directly; touch and PIN prompts appear on the
+  simulated OLED/keypad. On macOS `--hid` only works on builds carrying the
+  virtual-HID entitlement, and on Windows it returns the usual `Unsupported`
+  error; the simulator otherwise works unchanged on all three platforms.
 
 ## Data directories
 
@@ -177,6 +242,6 @@ thread:
   scripted this way).
 
 Under `run --presence ask` the touch prompt and the PIN prompt share stdin; the
-presence thread releases the stdin lock between reads so both respond in the
-same daemon session. Without `--pin`, PIN prompts on a daemon need a terminal
-attached to its stdin.
+presence thread skips reads while a PIN prompt is pending and releases the
+stdin lock between reads, so both respond in the same daemon session. Without
+`--pin`, PIN prompts on a daemon need a terminal attached to its stdin.

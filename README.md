@@ -56,7 +56,9 @@ and LED.
   emulating the LibreKey board: 4×3 keypad, 128×64 SSD1306-style OLED, status
   LED, long-press menu, PIN entry with retries, plus a console for
   register / sign-in / change-PIN and a live activity log. Supports onboard PIN
-  (`uv`) prompts end to end and can expose the same device over the TCP bridge.
+  (`uv`) prompts end to end and can expose the same device over the TCP bridge
+  or, with `--hid` (Linux `/dev/uhid`), as a real virtual FIDO HID device that
+  Chrome and libfido2 recognise as a security key.
 
 ## Quick start
 
@@ -95,9 +97,14 @@ librepass doctor
 # 4. Persistent daemon over TCP (works on Linux, macOS and Windows)
 librepass run --transport tcp --listen 127.0.0.1:3210 --presence ask
 
+# 4b. Linux: virtual FIDO HID device (Chrome / libfido2 see a security key)
+#     first install packaging/linux/70-librepass.rules (see docs/platforms.md)
+librepass run --transport hid --presence ask
+
 # 5. Desktop passkey simulator: virtual keypad + OLED (GPUI)
 cargo run -p librepass-sim
 cargo run -p librepass-sim -- --vault ./sim-vault.dat --tcp 127.0.0.1:3210
+cargo run -p librepass-sim -- --hid          # Linux: expose as virtual FIDO HID
 ```
 
 Or through the `justfile` (`just` prints the full recipe list):
@@ -105,7 +112,10 @@ Or through the `justfile` (`just` prints the full recipe list):
 ```sh
 just sim                 # run the simulator (debug)
 just sim-tcp 3210        # simulator + CTAPHID-over-TCP bridge on 127.0.0.1:3210
+just sim-hid             # simulator + virtual FIDO HID device (Linux /dev/uhid)
 just sim-fresh           # simulator on a throw-away vault instead of vault.dat
+just udev-install        # Linux: install the udev rule for /dev/uhid + /dev/hidraw*
+just daemon-hid          # Linux: CLI daemon over the virtual FIDO HID device
 just simr                # simulator, release build
 just cli demo            # CLI shortcuts: just cli <args>, just demo, just daemon
 just test                # cargo test --workspace (also: just test-sim, just test-core)
@@ -228,6 +238,10 @@ Typical flows:
 4. **TCP bridge** — start with `--tcp 127.0.0.1:3210` and the same device is
    reachable over CTAPHID/TCP (the log prints the bound address). Touch and PIN
    prompts appear on the simulated board.
+5. **Virtual FIDO HID** — on Linux start with `--hid` (after `just
+   udev-install`) and Chrome / libfido2 see *LibrePass Virtual Passkey* as a
+   security key; touch and PIN prompts appear on the simulated keypad/OLED.
+   Can be combined with `--tcp`.
 
 Options:
 
@@ -237,6 +251,7 @@ Options:
 | `--passphrase PW` | Vault passphrase (env `LIBREPASS_PASSPHRASE`) |
 | `--client-pin` | Keep clientPIN mode instead of switching the vault to onboard PIN (`uv`) |
 | `--tcp HOST:PORT` | Also serve the same device over the CTAPHID-over-TCP bridge |
+| `--hid` | Expose the same device as the platform virtual FIDO HID device (Linux `/dev/uhid`; needs `packaging/linux/70-librepass.rules`) |
 
 By default the simulator switches a non-PIN vault to onboard PIN (`LKS2`
 `uv_mode = internal`) so `uv: true` requests exercise the on-device PIN

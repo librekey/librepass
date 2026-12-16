@@ -8,11 +8,13 @@
 //!
 //! | OS      | Backend                         | Status |
 //! |---------|---------------------------------|--------|
-//! | Linux   | `/dev/uhid`                     | works (needs root or a udev rule for `/dev/uhid`) |
+//! | Linux   | `/dev/uhid`                     | works (needs the udev rule in `packaging/linux/70-librepass.rules` or root) |
 //! | macOS   | `IOHIDUserDevice` (IOKit)       | requires Apple-issued entitlement `com.apple.developer.hid.virtual.device` |
 //! | Windows | none (needs signed VHF driver)  | unsupported — use the TCP transport |
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::device::{Device, translate_report};
@@ -63,13 +65,16 @@ mod hid_linux;
 mod hid_macos;
 #[cfg(target_os = "windows")]
 mod hid_windows;
+/// Pure `/dev/uhid` event codec (compiled on every host so it can be unit
+/// tested without a Linux kernel).
+pub(crate) mod uhid_wire;
 
 /// Whether this platform offers a usable user-space virtual HID backend, and
 /// its name / caveats. A returned `Err` is a human-readable explanation.
 pub fn availability() -> Result<&'static str, String> {
     #[cfg(target_os = "linux")]
     {
-        Ok("linux-uhid (/dev/uhid; needs root or a udev rule)")
+        Ok("linux-uhid (/dev/uhid; apply packaging/linux/70-librepass.rules or run as root)")
     }
     #[cfg(target_os = "macos")]
     {
@@ -137,6 +142,63 @@ pub fn run<P: librekey_core::platform::Platform>(
             translate_report(&mut report);
             hid.send_input(&report)?;
         }
+    }
+    Ok(())
+}
+
+/// Serve a shared authenticator over the platform virtual HID device on the
+/// calling thread until `shutdown` is set.
+///
+/// This is the HID counterpart of [`crate::transport::tcp::serve`]: the
+/// simulator owns one `Device` behind a mutex and exposes it to CTAPHID hosts
+/// (Chrome, `libfido2`, …). Reports are pumped while holding the device lock;
+/// an operation that waits for user presence keeps the lock for its duration
+/// so keepalives flow and no other thread can steal the response.
+///
+/// `ready` receives the backend name once the device exists (so callers can
+/// report success synchronously), or the human-readable reason when
+/// [`open`] fails — the same error is returned from this function.
+pub fn serve<P: librekey_core::platform::Platform + Send + 'static>(
+    device: Arc<Mutex<Device<P>>>,
+    shutdown: Arc<AtomicBool>,
+    ready: SyncSender<Result<&'static str, String>>,
+) -> Result<(), Error> {
+    let mut hid = match open() {
+        Ok(hid) => hid,
+        Err(e) => {
+            let _ = ready.send(Err(e.to_string()));
+            return Err(e);
+        }
+    };
+    if ready.send(Ok(hid.backend_name())).is_err() {
+        return Ok(());
+    }
+    while !shutdown.load(Ordering::Relaxed) {
+        if let Some(mut report) = hid.recv_output(Duration::from_millis(5))? {
+            let mut dev = match device.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // OS HID stacks speak standard CTAPHID (INIT = 0x86, ...).
+            translate_report(&mut report);
+            dev.feed_packet(&report);
+            drain_reports(&mut *dev, hid.as_mut())?;
+            while dev.is_waiting_for_user() && !shutdown.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+                drain_reports(&mut *dev, hid.as_mut())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn drain_reports<P: librekey_core::platform::Platform>(
+    device: &mut Device<P>,
+    hid: &mut dyn VirtualHid,
+) -> Result<(), Error> {
+    for mut report in device.poll() {
+        translate_report(&mut report);
+        hid.send_input(&report)?;
     }
     Ok(())
 }

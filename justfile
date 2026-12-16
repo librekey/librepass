@@ -28,6 +28,10 @@ sim-tcp port="3210" *args:
 sim-fresh *args:
     cargo run -p librepass-sim -- --vault "${TMPDIR:-/tmp}/librepass-sim-vault.dat" "$@"
 
+# 启动模拟器并暴露虚拟 FIDO HID 设备（Linux:/dev/uhid；需先装 udev 规则，见 just udev-install）
+sim-hid *args:
+    cargo run -p librepass-sim -- --hid "$@"
+
 # ── 运行 CLI（librepass）────────────────────────────────
 
 # 运行 CLI 调试构建；参数透传：just cli demo、just cli list
@@ -41,6 +45,17 @@ demo:
 # 常驻守护进程（TCP 传输，交互式确认）；可加参数：just daemon --listen 127.0.0.1:3210
 daemon *args:
     cargo run -p librepass-cli -- run --transport tcp --presence ask "$@"
+
+# 常驻守护进程（Linux /dev/uhid 虚拟 FIDO HID，交互式确认）；需先装 udev 规则
+daemon-hid *args:
+    cargo run -p librepass-cli -- run --transport hid --presence ask "$@"
+
+# 安装 Linux udev 规则（需要 sudo）：授权 /dev/uhid 与虚拟设备生成的 /dev/hidraw*
+udev-install:
+    sudo cp packaging/linux/70-librepass.rules /etc/udev/rules.d/70-librepass.rules
+    sudo udevadm control --reload-rules
+    sudo udevadm trigger --subsystem-match=misc --subsystem-match=hidraw
+    @echo "已安装；若刚加入 plugdev/uaccess，请重新登录会话后再运行 just sim-hid / just daemon-hid"
 
 # ── 构建 ────────────────────────────────────────────────
 

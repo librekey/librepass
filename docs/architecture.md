@@ -135,6 +135,24 @@ applies that flip on every report crossing the boundary. The in-process
 world so that the TCP bridge and virtual HID device are byte-compatible with
 real host stacks.
 
+## Virtual FIDO HID transport
+
+`transport::hid` opens the platform backend (`VirtualHid` trait:
+`recv_output(timeout)` / `send_input(report)` / `backend_name()`), and every
+report crossing the boundary is passed through `translate_report` so hosts see
+standard CTAPHID. On Linux the backend is `/dev/uhid` (`hid_linux.rs`); its
+event codec lives in `uhid_wire.rs` and is unit-tested on every host.
+
+There are two service loops:
+
+* `hid::run(&mut Device, &mut dyn VirtualHid, &shutdown)` — exclusive device,
+  used by `librepass run --transport hid` (the terminal presence/PIN
+  responders run in side threads);
+* `hid::serve(Arc<Mutex<Device<P>>>, shutdown, ready)` — shared device, used
+  by `librepass-sim --hid`; it mirrors `tcp::serve` (keeps the mutex while an
+  operation waits for user presence so keepalives flow and no other thread can
+  steal the response) and reports the backend opening result via `ready`.
+
 ## TCP transport
 
 `librepass run --transport tcp` binds a listener (default `127.0.0.1:3210`).
@@ -221,6 +239,13 @@ using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
     `Arc<Mutex<Device<SimPlatform>>>` and served by
     `librepass_core::transport::tcp::serve` on a dedicated thread; the bound
     address is logged.
+  - **Virtual FIDO HID**: with `SimConfig::hid` (`--hid`) the same shared
+    device is served by `librepass_core::transport::hid::serve` on a dedicated
+    thread (Linux `/dev/uhid`). `serve` opens the platform backend, reports
+    readiness through a `SyncSender` (`Sim::spawn` surfaces `open()` errors
+    before the window opens) and pumps reports while holding the device mutex,
+    including the user-presence wait loop, exactly like the TCP bridge. The
+    sim log records the backend name once the device exists.
 - **`ui`** — GPUI view (`SimView`, built with `gpui-kit` 1.0):
   - **Device card**: LED indicator, OLED canvas (framebuffer painted as
     horizontal runs of lit pixels, scaled 3×) and the 4×3 keypad. Key caps

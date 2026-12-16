@@ -1130,8 +1130,11 @@ fn cmd_run(cli: &Globals, args: RunArgs) -> Result<(), Error> {
         TransportArg::Hid => {
             let mut hid_device = hid::open().map_err(|e| {
                 Error::Unsupported(format!(
-                    "virtual HID unavailable: {e}\nHint: use `librepass run --transport tcp --listen 127.0.0.1:3210` \
-                     on this platform, or the `register`/`login` simulation commands."
+                    "virtual HID unavailable: {e}\nHint: on Linux install packaging/linux/70-librepass.rules \
+                     (then `udevadm control --reload-rules && udevadm trigger`) so your user can open \
+                     /dev/uhid and the resulting /dev/hidraw* node; otherwise use \
+                     `librepass run --transport tcp --listen 127.0.0.1:3210` or the `register`/`login` \
+                     simulation commands."
                 ))
             })?;
             println!(

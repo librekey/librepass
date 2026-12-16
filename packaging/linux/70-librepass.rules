@@ -1,0 +1,24 @@
+# LibrePass virtual passkey — Linux udev rules
+#
+# 1) /dev/uhid: lets the active desktop user create the virtual FIDO HID
+#    device (`librepass run --transport hid`, `librepass-sim --hid`).
+# 2) /dev/hidraw*: lets the same user (Chrome, libfido2, …) open the hidraw
+#    node that the kernel creates for "LibrePass Virtual Passkey".
+#
+# Install:
+#   sudo cp packaging/linux/70-librepass.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger --subsystem-match=misc --subsystem-match=hidraw
+#
+# On a desktop with systemd-logind, TAG+="uaccess" grants access to the user
+# with the active seat session (log out/in or re-plug the device afterwards).
+# Headless machines without logind: add your user to the `plugdev` group
+# instead. If your distro names the hidraw node differently, a broad
+# fallback is:
+#   SUBSYSTEM=="hidraw", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+
+# 1) UHID control node — create/destroy the virtual HID device.
+KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+
+# 2) hidraw node of the virtual device — opened by browsers / libfido2.
+SUBSYSTEM=="hidraw", ENV{HID_NAME}=="LibrePass Virtual Passkey", TAG+="uaccess", MODE="0660", GROUP="plugdev"

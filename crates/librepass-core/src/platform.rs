@@ -315,7 +315,9 @@ pub fn spawn_stdin_presence(signal: Arc<PresenceSignal>) {
         use std::io::{BufRead, Write};
         let mut eof = false;
         loop {
-            if !eof && signal.is_waiting() {
+            // While an onboard PIN prompt is pending its own responder owns
+            // stdin; reading here too would race for the same terminal line.
+            if !eof && signal.is_waiting() && !signal.pin_waiting() {
                 let request = signal.request_text();
                 let request = if request.is_empty() {
                     "confirm the operation".to_string()

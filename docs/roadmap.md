@@ -46,15 +46,22 @@
   `cancel_pin`) answered by `DesktopPlatform` and a CLI responder thread.
 - CTAPHID over TCP transport (standard wire format, multiple concurrent
   connections, keepalive forwarding while waiting for user presence).
-- Linux virtual FIDO HID device via `/dev/uhid`.
+- Linux virtual FIDO HID device via `/dev/uhid`: pure UHID wire codec with
+  host-independent unit tests (`uhid_wire`), `UHID_GET_REPORT` /
+  `UHID_SET_REPORT` error replies, short-event zero extension, output report
+  type check; udev rule for `/dev/uhid` + `/dev/hidraw*` in
+  `packaging/linux/70-librepass.rules` (`just udev-install`); served from the
+  CLI daemon (`--transport hid`), the GPUI simulator (`librepass-sim --hid`)
+  and just recipes `sim-hid` / `daemon-hid` — Chrome and libfido2 enumerate
+  the authenticator as *LibrePass Virtual Passkey* on Linux.
 - macOS virtual FIDO HID device via `IOHIDUserDevice` (works when signed with
   the Apple-granted `com.apple.developer.hid.virtual.device` entitlement).
 - Windows: explicit `Unsupported` for virtual HID plus TCP fallback; all CLI
   simulation commands work.
-- Test suite: vault (8), WebAuthn/presence/capacity/credProtect/RP policy/
-  UV onboarding (14), TCP transport (3), CLI auth end-to-end (2), simulator
-  board/controller (25) + simulator flows (4); cross-target `cargo check` for
-  Linux and Windows.
+- Test suite: UHID wire codec (9), vault (8), WebAuthn/presence/capacity/
+  credProtect/RP policy/UV onboarding (14), TCP transport (3), CLI auth
+  end-to-end (2), simulator board/controller (25) + simulator flows (4);
+  cross-target `cargo check` for Linux and Windows.
 
 ## Limitations
 
@@ -72,7 +79,11 @@
   binary; unsigned development builds fall back to TCP/CLI simulation.
 - **Browser integration over TCP**: browsers do not speak CTAPHID over TCP
   directly; the TCP bridge is intended for host integrations, proxies, VMs and
-  tests.
+  tests. Chrome can use LibrePass directly only through the virtual FIDO HID
+  device on Linux (`--transport hid` / `librepass-sim --hid`).
+- **Linux UHID runtime verification**: the `/dev/uhid` backend and its wire
+  codec are covered by cross-compilation and pure unit tests; end-to-end
+  enumeration in Chrome still has to be exercised on a real Linux desktop.
 
 ## Next steps
 
