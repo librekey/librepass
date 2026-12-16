@@ -223,6 +223,22 @@ no GTK dependency):
   the TCP bridge in the `TCP bridge` chip;
 - if the tray cannot be created, closing the window quits the app as before.
 
+## Product GUI (`librepass-desktop`)
+
+`librepass-desktop` is the product front-end (design:
+[design/product-gui.md](design/product-gui.md)) built with GPUI + `gpui-kit`.
+It reuses `librepass-runtime` with `ProductPlatform`: interactive touch/PIN
+prompts are surfaced as native in-app approval and PIN-entry modals instead
+of the simulator's virtual keypad/OLED. On Linux it exposes the virtual FIDO
+HID device by default (same `/dev/uhid` backend and udev rule as the
+simulator; missing permission is a warning and the window still runs),
+so Chrome / libfido2 can drive registration and sign-in with the product UI.
+`--tcp` enables the CTAPHID-over-TCP bridge on every OS. Closing the window
+hides it to the tray (menu: 打开 LibrePass / 退出 LibrePass); the tooltip shows
+passkey count, transport and pending-prompt state. Recipes:
+`just desktop`, `just desktop-fresh`, `just desktop-tcp 3210`,
+`just desktop-hid`.
+
 ## Data directories
 
 | OS | Default data dir |

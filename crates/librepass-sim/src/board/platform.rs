@@ -29,6 +29,7 @@ use librekey_core::platform::{
     Operation, PinBuffer, PinInput, PinPurpose, Platform, Prompt, TransportId, UserEvent,
 };
 use librekey_core::ui::{self, LedMode, UiProfile, UiView};
+use librepass_runtime::{DevicePlatform, HostEvent, LogLevel};
 
 use super::display::{
     DisplayBuffer, PinNotice, render_idle, render_menu, render_message, render_pin, render_touch,
@@ -840,5 +841,32 @@ mod tests {
         ));
         let _ = p.poll_at(t + MESSAGE_MS + 1);
         assert_eq!(shared.snapshot().state, ScreenState::Idle);
+    }
+}
+
+impl DevicePlatform for SimPlatform {
+    fn idle(&mut self) {
+        self.idle_poll();
+    }
+
+    fn take_host_event(&mut self) -> Option<HostEvent> {
+        match self.take_menu_action()? {
+            MenuAction::ChangePin => Some(HostEvent::StartChangePin),
+            MenuAction::About => {
+                let now = self.now_ms();
+                self.show_message(MsgTag::About, now);
+                Some(HostEvent::Notice {
+                    level: LogLevel::Info,
+                    text: "About screen shown on OLED".into(),
+                })
+            }
+            MenuAction::None | MenuAction::Close => None,
+        }
+    }
+
+    fn change_pin_refused(&mut self, error: CtapError) {
+        let tag = error_tag(error);
+        let now = self.now_ms();
+        self.show_message(tag, now);
     }
 }

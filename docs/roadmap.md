@@ -55,6 +55,19 @@
   tried by default on Linux with a warning-only fallback when the udev rule is
   missing) and just recipes `sim-hid` / `daemon-hid` — Chrome and libfido2
   enumerate the authenticator as *LibrePass Virtual Passkey* on Linux.
+- Product GUI (`librepass-desktop`, M1): generic authenticator runtime
+  extracted into `librepass-runtime` (`DevicePlatform` seam, transports and
+  ceremonies shared with the simulator); GPUI product window with sidebar
+  (概览 / 通行密钥 / 活动记录 / 安全 / 设置), searchable passkey list,
+  detail panel (copy credential ID, delete with confirmation), status chips
+  (unlocked, HID transport, TCP bridge), activity log, security page (PIN
+  scheme, Change PIN) and settings; browser/WebAuthn requests surface as
+  approval and PIN-entry modals via `PresenceSignal` (fronts the window even
+  when hidden in the tray); tray residency; Linux auto virtual HID; recipes
+  `desktop`, `desktop-fresh`, `desktop-tcp`, `desktop-hid`, `test-desktop`.
+  Tests: runtime codec (3), desktop UI helpers (4) + tray helpers (3),
+  product-platform flows (2: onboard-PIN register/sign-in/remove and
+  touch-deny).
 - Simulator tray icon (`tray-icon` 0.28; StatusNotifierItem via `ksni` on
   Linux, no GTK): closing the window hides the simulator to the tray while the
   device thread and `--hid` / `--tcp` stay alive; the tray menu reopens the

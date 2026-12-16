@@ -1,6 +1,6 @@
 # LibrePass Desktop — 产品 GUI 设计
 
-状态：设计稿（v1）· 目标平台：Linux / macOS / Windows · 技术栈：Rust + GPUI（`gpui-kit`）
+状态：设计稿（v1，M1 已实现）· 目标平台：Linux / macOS / Windows · 技术栈：Rust + GPUI（`gpui-kit`）
 
 > 本文描述的是**面向最终用户的产品应用**（暂命名 `librepass-desktop`），
 > 不是现有的 `librepass-sim` 开发者模拟器。模拟器保留：它复刻 LibreKey
@@ -279,6 +279,11 @@ GPUI 组件复用 `gpui-kit`：`div` 布局、`overflow_y_scrollbar`、`Clipboar
 ---
 
 ## 8. 分期实现建议
+
+> 进度：**M1 已落地**（`librepass-runtime` 抽离 + `librepass-desktop`：三栏主窗口、
+> 通行密钥列表/搜索/详情/复制/删除确认、活动记录、安全页修改 PIN、设置页、托盘常驻、
+> Linux 自动虚拟 HID，以及基于 `PresenceSignal` 的认证确认 / PIN 弹窗）。
+> 仍属后续阶段：首次启动向导与口令解锁页、自动锁定、浏览器扩展桥、浅色主题与 i18n。
 
 | 阶段 | 内容 | 验收 |
 |------|------|------|

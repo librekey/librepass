@@ -1,0 +1,15 @@
+[package]
+name = "librepass-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Authenticator runtime for LibrePass: device thread, command/event channel, WebAuthn ceremonies and host transports (virtual FIDO HID, CTAPHID-over-TCP), generic over the platform seam"
+
+[dependencies]
+librepass-core.workspace = true
+librekey-core.workspace = true
+
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

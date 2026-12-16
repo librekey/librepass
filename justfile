@@ -1,5 +1,5 @@
 # LibrePass 常用命令入口 —— `just` 列出全部 recipe
-# 运行 GUI 模拟器：just sim；跑测试：just test；CLI：just cli <子命令>
+# 产品 GUI：just desktop（可先 export LIBREPASS_PASSPHRASE=...）；模拟器：just sim；跑测试：just test
 
 set shell := ["bash", "-cu"]
 set positional-arguments
@@ -34,6 +34,30 @@ sim-fresh *args:
 sim-hid *args:
     cargo run -p librepass-sim -- --hid "$@"
 
+# ── 运行产品 GUI（librepass-desktop）────────────────────
+# 需要先提供保险库口令：export LIBREPASS_PASSPHRASE=... 或 --passphrase
+# 关闭窗口收进托盘继续后台运行；浏览器请求会弹出确认 / PIN 弹窗。
+
+# 启动 LibrePass 产品 GUI（debug）；Linux 默认自动尝试暴露虚拟 FIDO HID
+desktop *args:
+    cargo run -p librepass-desktop -- "$@"
+
+# 启动 LibrePass 产品 GUI（release 构建）
+desktopr *args:
+    cargo run --release -p librepass-desktop -- "$@"
+
+# 用隔离的临时保险库启动产品 GUI
+desktop-fresh *args:
+    cargo run -p librepass-desktop -- --vault "${TMPDIR:-/tmp}/librepass-desktop-vault.dat" "$@"
+
+# 启动产品 GUI 并开 CTAPHID-over-TCP 桥（默认端口 3210）
+desktop-tcp port="3210" *args:
+    cargo run -p librepass-desktop -- --tcp 127.0.0.1:{{port}} "$@"
+
+# 启动产品 GUI 并显式暴露虚拟 FIDO HID 设备（Linux:/dev/uhid，失败退出；需 just udev-install）
+desktop-hid *args:
+    cargo run -p librepass-desktop -- --hid "$@"
+
 # ── 运行 CLI（librepass）────────────────────────────────
 
 # 运行 CLI 调试构建；参数透传：just cli demo、just cli list
@@ -65,9 +89,9 @@ udev-install:
 build:
     cargo build --workspace
 
-# 构建 release 版模拟器与 CLI
+# 构建 release 版产品 GUI、模拟器与 CLI
 build-release:
-    cargo build --release -p librepass-sim -p librepass-cli
+    cargo build --release -p librepass-desktop -p librepass-sim -p librepass-cli
 
 # ── 代码质量 ────────────────────────────────────────────
 
@@ -75,8 +99,8 @@ build-release:
 check:
     cargo check --workspace --all-targets
 
-# 跨平台类型检查：core/cli 对 Linux + 两种 Windows 目标，模拟器对 Windows(msvc)
-# （模拟器在 macOS 上交叉检查 Linux 需要交叉 C 工具链与系统库，故不在此列）
+# 跨平台类型检查：core/cli 对 Linux + 两种 Windows 目标，模拟器与产品 GUI 对 Windows(msvc)
+# （GPUI 应用在 macOS 上交叉检查 Linux 需要交叉 C 工具链与系统库，故不在此列）
 check-cross: check-linux check-sim-windows
 
 # core + cli 对三个目标的类型检查（无需交叉链接器）
@@ -85,14 +109,14 @@ check-linux:
     cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-msvc
     cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-gnu
 
-# 模拟器对 windows-msvc 的类型检查；macOS 上 GPUI 需要 llvm-rc（Homebrew llvm 提供）
+# 模拟器与产品 GUI 对 windows-msvc 的类型检查；macOS 上 GPUI 需要 llvm-rc（Homebrew llvm 提供）
 check-sim-windows:
     #!/usr/bin/env bash
     set -euo pipefail
     if ! command -v llvm-rc >/dev/null 2>&1 && [ -d /opt/homebrew/opt/llvm/bin ]; then
         export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
     fi
-    cargo check -p librepass-sim --all-targets --target x86_64-pc-windows-msvc
+    cargo check -p librepass-sim -p librepass-desktop --all-targets --target x86_64-pc-windows-msvc
 
 # 只格式化本次改动/新增的 .rs 文件。
 # 不要用 cargo fmt --all：仓库整体没按 rustfmt 排版，而且它会顺着 path 依赖把 ../librekey 一起格式化。
@@ -125,6 +149,10 @@ test-sim *args:
 # 只跑 core 的测试（vault / webauthn / TCP）
 test-core *args:
     cargo test -p librepass-core "$@"
+
+# 只跑产品 GUI 测试（纯函数单测 + 产品平台提示流程）；可透传参数
+test-desktop *args:
+    cargo test -p librepass-desktop "$@"
 
 # ── 清理 ────────────────────────────────────────────────
 

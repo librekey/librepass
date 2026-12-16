@@ -6,10 +6,11 @@ LibrePass is the desktop sibling of [LibreKey](../librekey), the open hardware
 FIDO2 security key. It reuses LibreKey's portable FIDO2/CTAP2 protocol core
 (`librekey-core`) and supplies everything a physical token normally provides on
 the host side: credential storage, user-presence confirmation, WebAuthn
-ceremony helpers and host-side transports. It ships two front-ends: a
-scriptable CLI (`librepass`) and a GPUI desktop simulator (`librepass-sim`)
-that looks and behaves like the hardware token — virtual keypad, 128×64 OLED
-and LED.
+ceremony helpers and host-side transports. It ships three front-ends: a scriptable CLI (`librepass`), the product
+desktop app (`librepass-desktop`, a passkey vault with browser approval
+prompts) and a GPUI developer simulator (`librepass-sim`) that looks and
+behaves like the hardware token — virtual keypad, 128×64 OLED and LED.
+All GUI front-ends share the same authenticator runtime (`librepass-runtime`).
 
 ```
 ┌──────────────────────────── librepass-cli ────────────────────────────┐
@@ -61,6 +62,31 @@ and LED.
   FIDO HID device that Chrome and libfido2 recognise as a security key. Lives
   in the system tray: closing the window hides it and the authenticator keeps
   running in the background until *Quit LibrePass*.
+
+## LibrePass Desktop (`librepass-desktop`)
+
+The product GUI (design: [docs/design/product-gui.md](docs/design/product-gui.md)):
+a three-column window with sidebar (概览 / 通行密钥 / 活动记录 / 安全 / 设置),
+searchable passkey list, detail panel (credential ID with copy, ES256,
+resident/device-bound, credProtect, sign counter, delete with confirmation),
+status bar (vault unlocked, security-key transport, TCP bridge), activity
+log, security page (PIN scheme, Change PIN for onboard PIN mode) and settings.
+Browser WebAuthn requests arrive through the virtual HID (Linux, tried by
+default) or `--tcp` and appear as centered approval / PIN-entry modals driven
+by the same `PresenceSignal`; closing the window hides it to the tray while
+the authenticator keeps running.
+
+```sh
+export LIBREPASS_PASSPHRASE='correct horse battery staple'
+just desktop              # product GUI (Linux auto-exposes /dev/uhid)
+just desktop-tcp 3210     # + CTAPHID-over-TCP bridge
+just desktop-hid          # force virtual HID (Linux, fails if unavailable)
+just desktop-fresh        # isolated temporary vault
+```
+
+Flags: `--vault PATH`, `--passphrase PW` (or `LIBREPASS_PASSPHRASE`),
+`--client-pin` (keep clientPIN mode instead of onboard PIN), `--tcp HOST:PORT`,
+`--hid`, `--no-hid`.
 
 ## Quick start
 

@@ -6,7 +6,9 @@ LibrePass is split into three crates that live in one Cargo workspace:
 |-------|------|----------------|
 | `crates/librepass-core` | library | vault, platform seam, device driver, WebAuthn simulation, transports |
 | `crates/librepass-cli` | binary `librepass` | command-line interface |
-| `crates/librepass-sim` | library + binary `librepass-sim` | GPUI hardware-token simulator: virtual keypad + OLED + `SimPlatform` |
+| `crates/librepass-runtime` | library | generic authenticator runtime: device thread, commands/events, WebAuthn ceremonies, transports (`DevicePlatform` seam) |
+| `crates/librepass-sim` | library + binary `librepass-sim` | GPUI hardware-token simulator: virtual keypad + OLED + `SimPlatform` on top of the runtime |
+| `crates/librepass-desktop` | library + binary `librepass-desktop` | GPUI product GUI: passkey vault, approval/permission modals (`ProductPlatform`), tray |
 
 The protocol layer (CTAPHID link, CTAP2 commands, CBOR, crypto, state
 serialization) is **not** duplicated here: it comes from `librekey-core` in the
@@ -299,3 +301,36 @@ Used directly from `../librekey/crates/librekey-core`:
 
 LibrePass pins no copy of the protocol: an update in `librekey-core` is picked
 up by rebuilding the workspace.
+## `librepass-runtime`
+
+`librepass-runtime` owns everything between the core authenticator and a
+front-end: the device thread (4 ms tick: commands, `Device::poll`, onboard
+PIN-change result, platform host events), the command/event channel
+(`register`, `sign_in`, `change_pin`, `remove_credential` → `Log` / `Status` /
+`Ceremony` events), WebAuthn ceremony execution with full RP-side
+verification and persistence, and the optional host transports (`tcp`,
+virtual FIDO HID via `hid::serve`) sharing the same
+`Arc<Mutex<Device<P>>>`.
+
+The platform seam is `DevicePlatform: librekey_core::platform::Platform` plus
+optional hooks: `idle()` (per-tick platform polling), `take_host_event()`
+(board menu selections → `HostEvent::StartChangePin` / `Notice`) and
+`change_pin_refused()`. `librepass-sim` implements it for `SimPlatform`
+(keypad scanner / OLED); `librepass-desktop` implements it for
+`ProductPlatform` (no-op hooks).
+
+## `librepass-desktop` (product GUI)
+
+`ProductPlatform` wraps `DesktopPlatform` in `PresenceMode::Interactive` and
+shares its `PresenceSignal` with the UI: the core's touch confirmations
+(`is_waiting` / `request_text` → `approve` / `cancel`) and onboard PIN
+prompts (`pin_request` → `submit_pin` / `cancel_pin`) become centered modals
+in `AppView`. The view keeps a `Runtime<ProductPlatform>`, the latest
+`RuntimeStatus`, the selected credential and an activity ring (last 200 log
+lines). A 16 ms pump ingests runtime events, detects prompt start/end (fronts
+the window and refreshes the tray tooltip: `等待确认` / `等待输入 PIN`), and
+drains tray commands. Pages: Overview, Passkeys (search via
+`filter_credentials`, detail panel, copy credential ID to clipboard, delete
+with confirmation), Activity, Security (PIN scheme/retries, Change PIN for
+onboard PIN mode, transport status) and Settings (vault path, version, quit).
+Trays: open window / quit; closing the window hides to the tray.
