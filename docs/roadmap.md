@@ -12,8 +12,10 @@
     sign in, change PIN, live status and activity log;
   - relying-party view in the console: registration result (credential ID,
     COSE public key, authData flags, clientData summary, challenge), assertion
-    result verified by the RP with `verify_assertion` (ES256 signature,
-    rpIdHash, UP/UV, signCount), passkey list from the vault with remove;
+    result verified by the RP with `verify_assertion_expected` (ceremony
+    challenge + origin, rpIdHash, UP/UV policy, RP-tracked signCount
+    monotonicity, ES256 signature) plus `verify_registration` for
+    registrations, passkey list from the vault with remove;
   - onboard PIN (`uv`) provisioning and verification through the keypad
     (`SetFirst` → `ConfirmNew` → touch, `Verify` → touch, retries shown on
     screen, change PIN from the menu);
@@ -25,10 +27,23 @@
 - Encrypted vault: AES-256-GCM, PBKDF2-HMAC-SHA256 (100 000 iterations),
   AAD-authenticated header, fresh nonce per commit, atomic tmp→fsync→rename,
   `0600` on Unix, wipe on reset, plaintext→encrypted upgrade.
-- WebAuthn simulation: `register`, `login`, `verify-assertion`, `demo`,
-  `list`, `info`, `remove`, `reset`, `vault status|encrypt`, `doctor`.
+- WebAuthn simulation: `register`, `login`, `verify-assertion`,
+  `verify-registration`, `demo`, `list`, `info`, `remove`, `reset`,
+  `vault status|encrypt`, `pin status|onboard|client|change`, `doctor`.
+- RP-policy verification in `librepass-core::webauthn`:
+  `verify_assertion_expected` (clientDataJSON type/origin/challenge, rpIdHash,
+  UP, optional UV requirement, signCount clone detection, ES256 signature),
+  `verify_registration` (attestation + clientDataJSON), and `login_all`
+  (browser-style `authenticatorGetNextAssertion` loop over multiple
+  discoverable passkeys).
+- CLI authentication: `--uv` on `register`/`login` (onboard PIN,
+  `SetFirst`/`ConfirmNew`/`Verify` prompts on the terminal or via `--pin` /
+  `LIBREPASS_PIN`), automatic `excludeList` from existing vault credentials,
+  `login --all`, `pin onboard|client|change|status`.
 - Presence policies (`auto` / `ask` / `deny`) with an interactive terminal
-  prompt and a thread-safe approval signal for tests.
+  prompt and a thread-safe approval signal for tests; the same signal carries
+  onboard PIN prompts (`PresenceSignal::pin_request` / `submit_pin` /
+  `cancel_pin`) answered by `DesktopPlatform` and a CLI responder thread.
 - CTAPHID over TCP transport (standard wire format, multiple concurrent
   connections, keepalive forwarding while waiting for user presence).
 - Linux virtual FIDO HID device via `/dev/uhid`.
@@ -36,18 +51,20 @@
   the Apple-granted `com.apple.developer.hid.virtual.device` entitlement).
 - Windows: explicit `Unsupported` for virtual HID plus TCP fallback; all CLI
   simulation commands work.
-- Test suite: vault (8), WebAuthn/presence/capacity/credProtect (10),
-  TCP transport (3); cross-target `cargo check` for Linux and Windows.
+- Test suite: vault (8), WebAuthn/presence/capacity/credProtect/RP policy/
+  UV onboarding (14), TCP transport (3), CLI auth end-to-end (2), simulator
+  board/controller (25) + simulator flows (4); cross-target `cargo check` for
+  Linux and Windows.
 
 ## Limitations
 
-- **PIN / user verification.** `librepass-sim`'s `SimPlatform` answers
-  `Prompt::Pin` (onboard PIN: setup, verification, change, retry counter) for
-  requests driven through the simulator. The CLI's `DesktopPlatform` still does
-  not implement `Prompt::Pin`, so `register/login --uv` and credentials
-  registered with `credProtect` level 3 are not yet usable from the CLI alone;
-  use the simulator or a WebAuthn request against the simulator's TCP bridge.
-  `clientPIN` (CTAP2 PIN/UV auth protocol) is not implemented by `librekey-core`.
+- **PIN / user verification.** Both `SimPlatform` (OLED/keypad) and
+  `DesktopPlatform` (terminal prompt or `--pin`) answer `Prompt::Pin`;
+  `librepass pin onboard` switches the vault to onboard PIN mode so
+  `register/login --uv` work from the CLI as well as the simulator. The CLI
+  does not yet drive the CTAP2 `clientPIN` protocol from the host side
+  (getKeyAgreement / setPIN / getPINToken), so a vault left in clientPIN mode
+  rejects `--uv` with guidance to run `librepass pin onboard`.
 - **CTAP1/U2F** is not supported by `librekey-core` (CTAPHID_MSG returns
   INVALID_CMD); LibrePass is a passkey (CTAP2) authenticator.
 - **Windows virtual HID** is not available (needs a signed kernel VHF driver).
@@ -62,11 +79,11 @@
 1. **Native user-presence UI** — replace/augment the terminal prompt with a
    native dialog (or tray notification) per OS when `run` is used as a daemon;
    optionally expose the prompt through the TCP protocol or a control socket.
-2. **PIN / UV support** — replay the simulator's `SimPlatform` PIN handling
-   in the CLI/desktop platform (PIN entry dialog, `--uv`), and add `clientPIN`
-   flows if `librekey-core` gains them, so `credProtect` level 3 and
-   UV-required operations work from the CLI too.
-   *(Onboard PIN setup/entry/change is done in `librepass-sim`.)*
+2. **Host-side `clientPIN` protocol** — implement the browser side of the
+   CTAP2 PIN/UV auth protocol in `librepass-core` (authenticatorKeyAgreement,
+   setPIN, changePIN, getPINToken, pinUvAuthParam) so `--uv` also works
+   against the default clientPIN vault mode and over the TCP bridge, without
+   switching the vault to onboard PIN mode.
 3. **Windows VHF bridge** — sign a KMDF Virtual HID Framework driver that
    forwards FIDO HID reports to/from the LibrePass process over a named pipe.
 4. **macOS distribution** — obtain `com.apple.developer.hid.virtual.device`,

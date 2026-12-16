@@ -5,6 +5,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -14,10 +15,13 @@ use librepass_core::info::DeviceInfo;
 use librepass_core::platform::spawn_stdin_presence;
 use librepass_core::transport::{hid, tcp};
 use librepass_core::vault::{self, DEFAULT_ITERATIONS, FileStorage};
-use librepass_core::webauthn::{self, AssertionOptions, RegistrationOptions};
-use librepass_core::{
-    Device, Error, PresenceMode, b64url_decode, b64url_encode, decode_id,
+use librepass_core::webauthn::{
+    self, AssertionExpectation, AssertionOptions, RegistrationExpectation, RegistrationOptions,
 };
+use librepass_core::{Device, Error, PresenceMode, b64url_decode, b64url_encode, decode_id};
+
+mod pin_prompt;
+use pin_prompt::{PinAnswerer, spawn_pin_responder};
 
 #[derive(Parser)]
 #[command(
@@ -35,8 +39,25 @@ struct Cli {
 
     /// Vault passphrase (prefer the LIBREPASS_PASSPHRASE environment variable;
     /// prompted on a terminal when the vault is encrypted)
-    #[arg(long, global = true, env = "LIBREPASS_PASSPHRASE", hide_env_values = true, value_name = "PW")]
+    #[arg(
+        long,
+        global = true,
+        env = "LIBREPASS_PASSPHRASE",
+        hide_env_values = true,
+        value_name = "PW"
+    )]
     passphrase: Option<String>,
+
+    /// Onboard PIN for uv=true ceremonies without a terminal prompt (prefer
+    /// the LIBREPASS_PIN environment variable)
+    #[arg(
+        long,
+        global = true,
+        env = "LIBREPASS_PIN",
+        hide_env_values = true,
+        value_name = "PIN"
+    )]
+    pin: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -78,8 +99,17 @@ enum Command {
     /// Simulate a WebAuthn authentication (CTAP2 getAssertion) and print the
     /// browser-shaped assertion JSON
     Login(LoginArgs),
-    /// Verify a login assertion JSON against the COSE public key printed by register
+    /// Verify a login assertion JSON against the RP policy and the COSE public
+    /// key printed by register
     VerifyAssertion(VerifyArgs),
+    /// Verify a registration JSON (attestation + clientDataJSON) against the
+    /// RP policy
+    VerifyRegistration(VerifyRegistrationArgs),
+    /// Inspect or change the onboard PIN mode of the vault
+    Pin {
+        #[command(subcommand)]
+        cmd: PinCmd,
+    },
     /// Run a self-contained register -> login -> verify demo on a temporary vault
     Demo,
     /// Run the persistent authenticator daemon over a transport
@@ -94,6 +124,18 @@ enum VaultCmd {
     Status,
     /// Encrypt an existing plaintext vault with a passphrase
     Encrypt,
+}
+
+#[derive(Subcommand)]
+enum PinCmd {
+    /// Show PIN state, UV mode and the getInfo PIN options
+    Status,
+    /// Switch the vault to onboard PIN mode (PIN entered on the device/terminal)
+    Onboard,
+    /// Switch the vault back to clientPIN mode (browser PIN/UV auth protocol)
+    Client,
+    /// Change the onboard PIN (prompts for current, new, repeat)
+    Change,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -153,6 +195,12 @@ struct RegisterArgs {
     /// credProtect extension level (1..=3)
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     cred_protect: Option<u8>,
+    /// Request user verification (uv=true): prompts for the onboard PIN
+    #[arg(long)]
+    uv: bool,
+    /// Do not put existing credentials for this user/RP into excludeList
+    #[arg(long)]
+    no_exclude: bool,
     /// User-presence policy
     #[arg(long, value_enum, default_value = "auto")]
     presence: PresenceArg,
@@ -176,6 +224,13 @@ struct LoginArgs {
     /// discoverable passkey for the RP is used.
     #[arg(long = "credential-id", value_name = "ID")]
     credential_ids: Vec<String>,
+    /// Request user verification (uv=true): prompts for the onboard PIN
+    #[arg(long)]
+    uv: bool,
+    /// Return every assertion when several discoverable passkeys match
+    /// (the browser's getNextAssertion loop); prints `{"credentials":[...]}`
+    #[arg(long)]
+    all: bool,
     /// User-presence policy
     #[arg(long, value_enum, default_value = "auto")]
     presence: PresenceArg,
@@ -195,6 +250,37 @@ struct VerifyArgs {
     /// Path to the JSON printed by `librepass login`
     #[arg(long)]
     assertion: PathBuf,
+    /// Expected challenge (base64url) that was sent to the browser
+    #[arg(long)]
+    challenge: Option<String>,
+    /// Expected origin (e.g. https://example.com)
+    #[arg(long)]
+    origin: Option<String>,
+    /// Require the UV flag (user verification)
+    #[arg(long)]
+    require_uv: bool,
+    /// Previous signature counter for clone detection (0 = first use)
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    last_sign_count: u32,
+}
+
+#[derive(Args)]
+struct VerifyRegistrationArgs {
+    /// Path to the JSON printed by `librepass register`
+    #[arg(long)]
+    registration: PathBuf,
+    /// Relying party ID the registration was created for
+    #[arg(long)]
+    rp_id: String,
+    /// Expected challenge (base64url) that was sent to the browser
+    #[arg(long)]
+    challenge: Option<String>,
+    /// Expected origin (e.g. https://example.com)
+    #[arg(long)]
+    origin: Option<String>,
+    /// Require the UV flag (user verification)
+    #[arg(long)]
+    require_uv: bool,
 }
 
 #[derive(Args)]
@@ -223,12 +309,14 @@ fn main() {
 struct Globals {
     data_dir: Option<PathBuf>,
     passphrase: Option<String>,
+    pin: Option<String>,
 }
 
 fn run(cli: Cli) -> Result<(), Error> {
     let globals = Globals {
         data_dir: cli.data_dir,
         passphrase: cli.passphrase,
+        pin: cli.pin,
     };
     match cli.command {
         Command::Info { json } => cmd_info(&globals, json),
@@ -239,6 +327,8 @@ fn run(cli: Cli) -> Result<(), Error> {
         Command::Register(args) => cmd_register(&globals, args),
         Command::Login(args) => cmd_login(&globals, args),
         Command::VerifyAssertion(args) => cmd_verify_assertion(args),
+        Command::VerifyRegistration(args) => cmd_verify_registration(args),
+        Command::Pin { cmd } => cmd_pin(&globals, cmd),
         Command::Demo => cmd_demo(),
         Command::Run(args) => cmd_run(&globals, args),
         Command::Doctor => cmd_doctor(&globals),
@@ -315,6 +405,29 @@ fn build_device(
     Ok(device)
 }
 
+/// Answer onboard PIN prompts (`Prompt::Pin`) on the terminal or from `--pin`.
+fn spawn_pin_ui(device: &Device, pin: Option<&str>) {
+    let answerer = match pin {
+        Some(pin) => PinAnswerer::Fixed(pin.to_string()),
+        None => PinAnswerer::Prompt,
+    };
+    spawn_pin_responder(device.platform().signal(), answerer);
+}
+
+/// uv=true needs onboard PIN mode: clientPIN (browser PIN/UV auth protocol)
+/// is not driven by these simulation commands.
+fn require_onboard_pin_mode(device: &Device) -> Result<(), Error> {
+    if device.engine().state().uv_internal() {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(
+            "uv=true needs onboard PIN mode, but this vault uses clientPIN mode; \
+             run `librepass pin onboard` first (or use the GUI simulator)"
+                .into(),
+        ))
+    }
+}
+
 fn print_json(value: &serde_json::Value, compact: bool) -> Result<(), Error> {
     let text = if compact {
         serde_json::to_string(value)?
@@ -338,7 +451,10 @@ fn cmd_info(cli: &Globals, as_json: bool) -> Result<(), Error> {
     let info = DeviceInfo::parse(&device.get_info()?)?;
     let state = device.engine().state();
     let total = state.cred_count;
-    let resident = state.creds[..total].iter().filter(|c| c.is_resident()).count();
+    let resident = state.creds[..total]
+        .iter()
+        .filter(|c| c.is_resident())
+        .count();
 
     if as_json {
         let value = serde_json::json!({
@@ -361,44 +477,81 @@ fn cmd_info(cli: &Globals, as_json: bool) -> Result<(), Error> {
         return print_json(&value, false);
     }
 
-    println!("Platform: {} ({})", config::platform_name(), std::env::consts::ARCH);
+    println!(
+        "Platform: {} ({})",
+        config::platform_name(),
+        std::env::consts::ARCH
+    );
     match hid::availability() {
         Ok(name) => println!("Virtual HID: available — {name}"),
         Err(reason) => println!("Virtual HID: unavailable — {reason}"),
     }
     println!("Data dir: {}", dir.display());
     if !status.exists {
-        println!("Vault: {} (not created yet; capacity {} bytes)", path.display(), vault::CAPACITY);
+        println!(
+            "Vault: {} (not created yet; capacity {} bytes)",
+            path.display(),
+            vault::CAPACITY
+        );
     } else if status.encrypted {
         println!(
             "Vault: {} — encrypted (AES-256-GCM, PBKDF2-HMAC-SHA256 {} iterations)",
             path.display(),
             status.iterations
         );
-        println!("Vault size: {} / {} bytes (on disk {} bytes)", status.snapshot_size, vault::CAPACITY, status.file_size);
+        println!(
+            "Vault size: {} / {} bytes (on disk {} bytes)",
+            status.snapshot_size,
+            vault::CAPACITY,
+            status.file_size
+        );
     } else {
         println!("Vault: {} — unencrypted (development mode)", path.display());
-        println!("Vault size: {} / {} bytes", status.snapshot_size, vault::CAPACITY);
+        println!(
+            "Vault size: {} / {} bytes",
+            status.snapshot_size,
+            vault::CAPACITY
+        );
     }
-    println!("Credentials: {resident} resident / {total} total (capacity {})", librekey_core::state::MAX_CREDENTIALS);
+    println!(
+        "Credentials: {resident} resident / {total} total (capacity {})",
+        librekey_core::state::MAX_CREDENTIALS
+    );
     println!("getInfo:");
     println!("  versions: {}", info.versions.join(", "));
-    println!("  extensions: {}", if info.extensions.is_empty() { "-".into() } else { info.extensions.join(", ") });
+    println!(
+        "  extensions: {}",
+        if info.extensions.is_empty() {
+            "-".into()
+        } else {
+            info.extensions.join(", ")
+        }
+    );
     match info.aaguid_ascii() {
         Some(text) => println!("  aaguid: {} (\"{}\")", info.aaguid, text),
         None => println!("  aaguid: {}", info.aaguid),
     }
-    let options: Vec<String> = info.options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let options: Vec<String> = info
+        .options
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
     println!("  options: {}", options.join(" "));
     println!("  maxMsgSize: {}", info.max_msg_size);
     println!("  pinUvAuthProtocols: {:?}", info.pin_uv_auth_protocols);
-    println!("  maxCredentialCountInList: {}", info.max_credential_count_in_list);
+    println!(
+        "  maxCredentialCountInList: {}",
+        info.max_credential_count_in_list
+    );
     println!("  maxCredentialIdLength: {}", info.max_credential_id_length);
     println!("  transports: {}", info.transports.join(", "));
     println!("  algorithms: {}", info.algorithms.join(", "));
     println!("  minPINLength: {}", info.min_pin_length);
     println!("  firmwareVersion: 0x{:08x}", info.firmware_version);
-    println!("  remainingDiscoverableCredentials: {}", info.remaining_discoverable_credentials);
+    println!(
+        "  remainingDiscoverableCredentials: {}",
+        info.remaining_discoverable_credentials
+    );
     Ok(())
 }
 
@@ -438,7 +591,17 @@ fn cmd_list(cli: &Globals, as_json: bool) -> Result<(), Error> {
         println!("No credentials stored in {}.", path.display());
         return Ok(());
     }
-    println!("{:<3} {:<44} {:<16} {:<40} {:<4} {:<4} {:>6} {:>5}", "IDX", "CREDENTIAL ID (b64url)", "USER", "RP ID HASH (sha256)", "RK", "PROT", "SIGNS", "SEQ");
+    println!(
+        "{:<3} {:<44} {:<16} {:<40} {:<4} {:<4} {:>6} {:>5}",
+        "IDX",
+        "CREDENTIAL ID (b64url)",
+        "USER",
+        "RP ID HASH (sha256)",
+        "RK",
+        "PROT",
+        "SIGNS",
+        "SEQ"
+    );
     for (i, c) in creds.iter().enumerate() {
         let user = if !c.user_name().is_empty() {
             String::from_utf8_lossy(c.user_name()).into_owned()
@@ -533,20 +696,32 @@ fn cmd_vault(cli: &Globals, cmd: VaultCmd) -> Result<(), Error> {
                 println!("vault: {} (not created yet)", path.display());
             } else if status.encrypted {
                 println!("vault: {}", path.display());
-                println!("  encrypted: yes (AES-256-GCM, PBKDF2-HMAC-SHA256, {} iterations)", status.iterations);
-                println!("  snapshot: {} bytes; file: {} bytes", status.snapshot_size, status.file_size);
+                println!(
+                    "  encrypted: yes (AES-256-GCM, PBKDF2-HMAC-SHA256, {} iterations)",
+                    status.iterations
+                );
+                println!(
+                    "  snapshot: {} bytes; file: {} bytes",
+                    status.snapshot_size, status.file_size
+                );
             } else {
                 println!("vault: {}", path.display());
                 println!("  encrypted: no (development mode)");
-                println!("  snapshot: {} bytes; file: {} bytes", status.snapshot_size, status.file_size);
-                println!("  hint: set LIBREPASS_PASSPHRASE for new vaults, or run `librepass vault encrypt`");
+                println!(
+                    "  snapshot: {} bytes; file: {} bytes",
+                    status.snapshot_size, status.file_size
+                );
+                println!(
+                    "  hint: set LIBREPASS_PASSPHRASE for new vaults, or run `librepass vault encrypt`"
+                );
             }
         }
         VaultCmd::Encrypt => {
             let status = vault::vault_status(&path)?;
             if !status.exists {
                 return Err(Error::InvalidInput(
-                    "no vault exists yet; run a command with LIBREPASS_PASSPHRASE set instead".into(),
+                    "no vault exists yet; run a command with LIBREPASS_PASSPHRASE set instead"
+                        .into(),
                 ));
             }
             if status.encrypted {
@@ -566,7 +741,8 @@ fn cmd_vault(cli: &Globals, cmd: VaultCmd) -> Result<(), Error> {
                 }
                 None => {
                     return Err(Error::InvalidInput(
-                        "a passphrase is required (set LIBREPASS_PASSPHRASE or pass --passphrase)".into(),
+                        "a passphrase is required (set LIBREPASS_PASSPHRASE or pass --passphrase)"
+                            .into(),
                     ));
                 }
             };
@@ -575,7 +751,10 @@ fn cmd_vault(cli: &Globals, cmd: VaultCmd) -> Result<(), Error> {
             }
             let mut storage = FileStorage::open(&path, None)?;
             storage.encrypt_with_passphrase(&passphrase)?;
-            println!("vault encrypted: {} (PBKDF2-HMAC-SHA256, {DEFAULT_ITERATIONS} iterations, AES-256-GCM)", path.display());
+            println!(
+                "vault encrypted: {} (PBKDF2-HMAC-SHA256, {DEFAULT_ITERATIONS} iterations, AES-256-GCM)",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -590,6 +769,10 @@ fn cmd_register(cli: &Globals, args: RegisterArgs) -> Result<(), Error> {
     let passphrase = resolve_passphrase(cli)?;
     maybe_notice_plaintext(&path, passphrase.as_deref())?;
     let mut device = build_device(&path, passphrase.as_deref(), args.presence)?;
+    spawn_pin_ui(&device, cli.pin.as_deref());
+    if args.uv {
+        require_onboard_pin_mode(&device)?;
+    }
 
     let mut opts = RegistrationOptions::new(args.rp_id, args.user_id.into_bytes());
     if let Some(name) = args.rp_name {
@@ -607,6 +790,19 @@ fn cmd_register(cli: &Globals, args: RegisterArgs) -> Result<(), Error> {
     opts.challenge = decode_challenge(args.challenge)?;
     opts.resident = !args.non_resident;
     opts.cred_protect = args.cred_protect;
+    opts.user_verification = args.uv;
+
+    // A real RP sends the user's existing credentials for this RP as the
+    // excludeList so the authenticator refuses to register a duplicate.
+    if !args.no_exclude {
+        let rp_hash = librekey_core::crypto::sha256(opts.rp_id.as_bytes());
+        let state = device.engine().state();
+        for c in &state.creds[..state.cred_count] {
+            if c.rp_id_hash == rp_hash && c.user_id() == opts.user_id.as_slice() {
+                opts.exclude_credentials.push(c.cred_id.to_vec());
+            }
+        }
+    }
 
     let registration = webauthn::register(&mut device, &opts)?;
     print_json(&registration.to_json_value(), args.compact)
@@ -616,12 +812,17 @@ fn cmd_login(cli: &Globals, args: LoginArgs) -> Result<(), Error> {
     let path = vault_file(cli);
     let passphrase = resolve_passphrase(cli)?;
     let mut device = build_device(&path, passphrase.as_deref(), args.presence)?;
+    spawn_pin_ui(&device, cli.pin.as_deref());
+    if args.uv {
+        require_onboard_pin_mode(&device)?;
+    }
 
     let mut opts = AssertionOptions::new(args.rp_id);
     if let Some(origin) = args.origin {
         opts.origin = origin;
     }
     opts.challenge = decode_challenge(args.challenge)?;
+    opts.user_verification = args.uv;
     if !args.credential_ids.is_empty() {
         let mut ids = Vec::with_capacity(args.credential_ids.len());
         for raw in &args.credential_ids {
@@ -630,6 +831,15 @@ fn cmd_login(cli: &Globals, args: LoginArgs) -> Result<(), Error> {
         opts.allow_credentials = Some(ids);
     }
 
+    if args.all {
+        let assertions = webauthn::login_all(&mut device, &opts)?;
+        let credentials: Vec<serde_json::Value> =
+            assertions.iter().map(|a| a.to_json_value()).collect();
+        return print_json(
+            &serde_json::json!({ "credentials": credentials }),
+            args.compact,
+        );
+    }
     let assertion = webauthn::login(&mut device, &opts)?;
     print_json(&assertion.to_json_value(), args.compact)
 }
@@ -639,7 +849,17 @@ fn json_b64_field(obj: &serde_json::Value, field: &str) -> Result<Vec<u8>, Error
         .get(field)
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::InvalidInput(format!("assertion JSON missing response.{field}")))?;
-    b64url_decode(raw).map_err(|e| Error::InvalidInput(format!("response.{field} is not base64url: {e}")))
+    b64url_decode(raw)
+        .map_err(|e| Error::InvalidInput(format!("response.{field} is not base64url: {e}")))
+}
+
+fn decode_expected_challenge(arg: &Option<String>) -> Result<Option<Vec<u8>>, Error> {
+    match arg {
+        Some(raw) => b64url_decode(raw)
+            .map(Some)
+            .map_err(|e| Error::InvalidInput(format!("invalid --challenge (base64url): {e}"))),
+        None => Ok(None),
+    }
 }
 
 fn cmd_verify_assertion(args: VerifyArgs) -> Result<(), Error> {
@@ -654,15 +874,156 @@ fn cmd_verify_assertion(args: VerifyArgs) -> Result<(), Error> {
     let cose_key = b64url_decode(&args.cose_key)
         .map_err(|e| Error::InvalidInput(format!("invalid --cose-key: {e}")))?;
 
-    let verified = webauthn::verify_assertion(
-        &args.rp_id,
+    let challenge = decode_expected_challenge(&args.challenge)?;
+    let mut expected = AssertionExpectation::new(&args.rp_id)
+        .require_uv(args.require_uv)
+        .last_sign_count(args.last_sign_count);
+    if let Some(origin) = &args.origin {
+        expected = expected.origin(origin);
+    }
+    if let Some(challenge) = &challenge {
+        expected = expected.challenge(challenge);
+    }
+
+    let verified = webauthn::verify_assertion_expected(
         &client_data_json,
         &authenticator_data,
         &signature,
         &cose_key,
+        &expected,
     )?;
     println!("{}", serde_json::to_string_pretty(&verified)?);
     Ok(())
+}
+
+fn cmd_verify_registration(args: VerifyRegistrationArgs) -> Result<(), Error> {
+    let bytes = std::fs::read(&args.registration)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let response = value
+        .get("response")
+        .ok_or_else(|| Error::InvalidInput("registration JSON has no response object".into()))?;
+    let client_data_json = json_b64_field(response, "clientDataJSON")?;
+    let attestation_object = json_b64_field(response, "attestationObject")?;
+
+    let challenge = decode_expected_challenge(&args.challenge)?;
+    let mut expected = RegistrationExpectation::new(&args.rp_id).require_uv(args.require_uv);
+    if let Some(origin) = &args.origin {
+        expected = expected.origin(origin);
+    }
+    if let Some(challenge) = &challenge {
+        expected = expected.challenge(challenge);
+    }
+
+    let verified =
+        webauthn::verify_registration(&client_data_json, &attestation_object, &expected)?;
+    println!("{}", serde_json::to_string_pretty(&verified)?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// pin
+// ---------------------------------------------------------------------------
+
+const PIN_RETRIES_MAX: u8 = 8;
+
+fn cmd_pin(cli: &Globals, cmd: PinCmd) -> Result<(), Error> {
+    let path = vault_file(cli);
+    let passphrase = resolve_passphrase(cli)?;
+    match cmd {
+        PinCmd::Status => {
+            let mut device = build_device(&path, passphrase.as_deref(), PresenceArg::Auto)?;
+            let info = DeviceInfo::parse(&device.get_info()?)?;
+            let state = device.engine().state();
+            println!("PIN set: {}", if state.pin_set { "yes" } else { "no" });
+            println!(
+                "UV mode: {}",
+                if state.uv_internal() {
+                    "onboard PIN (internal; entered on the device/terminal)"
+                } else {
+                    "clientPIN (browser PIN/UV auth protocol)"
+                }
+            );
+            if state.pin_set {
+                println!("Retries left: {} / {}", state.pin_retries, PIN_RETRIES_MAX);
+            }
+            let client_pin = info.options.get("clientPin").copied().unwrap_or(false);
+            println!("getInfo clientPin option: {client_pin}");
+            println!(
+                "getInfo pinUvAuthProtocols: {:?}",
+                info.pin_uv_auth_protocols
+            );
+            println!("getInfo minPINLength: {}", info.min_pin_length);
+            Ok(())
+        }
+        PinCmd::Onboard => {
+            let mut device = build_device(&path, passphrase.as_deref(), PresenceArg::Auto)?;
+            let already = device.engine().state().uv_internal();
+            device
+                .engine_mut()
+                .set_uv_mode(true)
+                .map_err(|e| Error::Protocol(format!("cannot enable onboard PIN mode: {e:?}")))?;
+            if already {
+                println!("vault is already in onboard PIN mode");
+            } else {
+                println!(
+                    "onboard PIN mode enabled: the first `register --uv` provisions the PIN \
+                     (use --pin or LIBREPASS_PIN for non-interactive runs)"
+                );
+            }
+            Ok(())
+        }
+        PinCmd::Client => {
+            let mut device = build_device(&path, passphrase.as_deref(), PresenceArg::Auto)?;
+            let already = !device.engine().state().uv_internal();
+            device
+                .engine_mut()
+                .set_uv_mode(false)
+                .map_err(|e| Error::Protocol(format!("cannot enable clientPIN mode: {e:?}")))?;
+            if already {
+                println!("vault is already in clientPIN mode");
+            } else {
+                println!(
+                    "clientPIN mode enabled (browser PIN/UV auth protocol; onboard PIN prompts are disabled)"
+                );
+            }
+            Ok(())
+        }
+        PinCmd::Change => {
+            if cli.pin.is_some() {
+                return Err(Error::InvalidInput(
+                    "`pin change` prompts for the current and new PIN separately; \
+                     unset LIBREPASS_PIN and run it interactively"
+                        .into(),
+                ));
+            }
+            let mut device = build_device(&path, passphrase.as_deref(), PresenceArg::Auto)?;
+            spawn_pin_ui(&device, None);
+            let now = device.now_ms();
+            device
+                .engine_mut()
+                .start_change_pin(now)
+                .map_err(|e| Error::Protocol(format!("cannot change PIN: {e:?}")))?;
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                device.poll();
+                if let Some(result) = device.engine_mut().take_change_pin_result() {
+                    match result {
+                        Ok(()) => {
+                            println!("onboard PIN changed");
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            return Err(Error::Protocol(format!("PIN change failed: {e:?}")));
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::Protocol("PIN change timed out".into()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 fn cmd_demo() -> Result<(), Error> {
@@ -696,7 +1057,10 @@ fn cmd_demo() -> Result<(), Error> {
         "3. getAssertion: credentialId={} signCount={} userHandle={:?}",
         b64url_encode(&assertion.credential_id),
         assertion.sign_count,
-        assertion.user_handle.as_deref().map(String::from_utf8_lossy)
+        assertion
+            .user_handle
+            .as_deref()
+            .map(String::from_utf8_lossy)
     );
 
     let verified = webauthn::verify_assertion(
@@ -712,11 +1076,18 @@ fn cmd_demo() -> Result<(), Error> {
     );
 
     let state = device.engine().state();
-    let resident = state.creds[..state.cred_count].iter().filter(|c| c.is_resident()).count();
+    let resident = state.creds[..state.cred_count]
+        .iter()
+        .filter(|c| c.is_resident())
+        .count();
     println!(
         "5. stored credentials: {resident} resident / {} total (vault: {} bytes)",
         state.cred_count,
-        dir.path().join(config::VAULT_FILE_NAME).metadata().map(|m| m.len()).unwrap_or(0)
+        dir.path()
+            .join(config::VAULT_FILE_NAME)
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0)
     );
     Ok(())
 }
@@ -742,6 +1113,7 @@ fn cmd_run(cli: &Globals, args: RunArgs) -> Result<(), Error> {
     if mode == PresenceMode::Interactive {
         spawn_stdin_presence(device.platform().signal());
     }
+    spawn_pin_ui(&device, cli.pin.as_deref());
 
     match args.transport {
         TransportArg::Tcp => {
@@ -779,7 +1151,11 @@ fn cmd_doctor(cli: &Globals) -> Result<(), Error> {
     let path = config::vault_path(&dir);
 
     println!("LibrePass doctor");
-    println!("  platform: {} ({})", config::platform_name(), std::env::consts::ARCH);
+    println!(
+        "  platform: {} ({})",
+        config::platform_name(),
+        std::env::consts::ARCH
+    );
     println!("  data dir: {}", dir.display());
 
     let writable = match std::fs::create_dir_all(&dir) {
@@ -790,7 +1166,10 @@ fn cmd_doctor(cli: &Globals) -> Result<(), Error> {
         }
         Err(_) => false,
     };
-    println!("  data dir writable: {}", if writable { "yes" } else { "NO" });
+    println!(
+        "  data dir writable: {}",
+        if writable { "yes" } else { "NO" }
+    );
 
     match vault::vault_status(&path) {
         Ok(status) if !status.exists => println!("  vault: {} (not created yet)", path.display()),
@@ -800,7 +1179,11 @@ fn cmd_doctor(cli: &Globals) -> Result<(), Error> {
             status.iterations,
             status.file_size
         ),
-        Ok(status) => println!("  vault: {} (unencrypted, {} bytes)", path.display(), status.file_size),
+        Ok(status) => println!(
+            "  vault: {} (unencrypted, {} bytes)",
+            path.display(),
+            status.file_size
+        ),
         Err(e) => println!("  vault: {} (unreadable: {e})", path.display()),
     }
 

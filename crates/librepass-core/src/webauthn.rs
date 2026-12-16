@@ -9,8 +9,8 @@
 
 use librekey_core::cbor::Writer;
 use librekey_core::crypto;
-use librekey_core::ctap2::{CMD_GET_ASSERTION, CMD_MAKE_CREDENTIAL};
-use serde::Serialize;
+use librekey_core::ctap2::{CMD_GET_ASSERTION, CMD_GET_NEXT_ASSERTION, CMD_MAKE_CREDENTIAL};
+use serde::{Deserialize, Serialize};
 
 use librekey_core::platform::Platform;
 
@@ -322,11 +322,42 @@ impl Assertion {
     }
 }
 
-/// Simulate `navigator.credentials.get()` against the authenticator.
+/// Simulate `navigator.credentials.get()` against the authenticator and
+/// return the first assertion.
 pub fn login<P: Platform>(
     device: &mut Device<P>,
     opts: &AssertionOptions,
 ) -> Result<Assertion, Error> {
+    let (first, _) = perform_get_assertion(device, opts)?;
+    Ok(first)
+}
+
+/// Simulate `navigator.credentials.get()` including the browser's follow-up
+/// `authenticatorGetNextAssertion` calls when `numberOfCredentials > 1`.
+///
+/// A discoverable login that matches several passkeys for the RP returns every
+/// assertion (each signed, each with its own incremented signature counter), so
+/// the relying party can offer an account chooser.
+pub fn login_all<P: Platform>(
+    device: &mut Device<P>,
+    opts: &AssertionOptions,
+) -> Result<Vec<Assertion>, Error> {
+    let (first, client_data_json) = perform_get_assertion(device, opts)?;
+    let total = first.credential_count.unwrap_or(1).max(1) as usize;
+    let mut out = Vec::with_capacity(total);
+    out.push(first);
+    for _ in 1..total {
+        // CTAP2 `authenticatorGetNextAssertion` takes an empty CBOR map.
+        let resp = device.ctap2(CMD_GET_NEXT_ASSERTION, &[0xa0])?;
+        out.push(parse_assertion_response(&resp, &client_data_json)?);
+    }
+    Ok(out)
+}
+
+fn perform_get_assertion<P: Platform>(
+    device: &mut Device<P>,
+    opts: &AssertionOptions,
+) -> Result<(Assertion, Vec<u8>), Error> {
     let challenge = if opts.challenge.is_empty() {
         random_challenge()?
     } else {
@@ -376,7 +407,12 @@ pub fn login<P: Platform>(
     })?;
 
     let resp = device.ctap2(CMD_GET_ASSERTION, &params)?;
-    let v = Value::parse(&resp)
+    let assertion = parse_assertion_response(&resp, &client_data_json)?;
+    Ok((assertion, client_data_json))
+}
+
+fn parse_assertion_response(resp: &[u8], client_data_json: &[u8]) -> Result<Assertion, Error> {
+    let v = Value::parse(resp)
         .map_err(|e| Error::Protocol(format!("invalid getAssertion CBOR: {e:?}")))?;
 
     let credential_id = v
@@ -423,7 +459,7 @@ pub fn login<P: Platform>(
 
     Ok(Assertion {
         credential_id,
-        client_data_json,
+        client_data_json: client_data_json.to_vec(),
         authenticator_data,
         signature,
         user_handle,
@@ -546,6 +582,148 @@ pub fn parse_cose_es256_key(cose: &[u8]) -> Result<([u8; 32], [u8; 32]), Error> 
     Ok((xa, ya))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct ParsedClientData {
+    #[serde(rename = "type")]
+    ty: String,
+    challenge: String,
+    origin: String,
+    #[serde(rename = "crossOrigin", default)]
+    cross_origin: bool,
+}
+
+fn parse_client_data(client_data_json: &[u8]) -> Result<ParsedClientData, Error> {
+    serde_json::from_slice(client_data_json)
+        .map_err(|e| Error::Protocol(format!("invalid clientDataJSON: {e}")))
+}
+
+/// Validate the collected client data the browser sent to the RP: ceremony
+/// type, `crossOrigin`, and (when given) origin and challenge.
+fn check_client_data(
+    client_data_json: &[u8],
+    expected_type: &str,
+    origin: Option<&str>,
+    challenge: Option<&[u8]>,
+) -> Result<ParsedClientData, Error> {
+    let cd = parse_client_data(client_data_json)?;
+    if cd.ty != expected_type {
+        return Err(Error::Protocol(format!(
+            "clientDataJSON type is {:?}, expected {expected_type:?}",
+            cd.ty
+        )));
+    }
+    if cd.cross_origin {
+        return Err(Error::Protocol("clientDataJSON crossOrigin is true".into()));
+    }
+    if let Some(origin) = origin {
+        if cd.origin != origin {
+            return Err(Error::Protocol(format!(
+                "clientDataJSON origin mismatch: got {:?}, expected {origin:?}",
+                cd.origin
+            )));
+        }
+    }
+    if let Some(challenge) = challenge {
+        let expected = b64url_encode(challenge);
+        if !crypto::ct_eq(cd.challenge.as_bytes(), expected.as_bytes()) {
+            return Err(Error::Protocol("clientDataJSON challenge mismatch".into()));
+        }
+    }
+    Ok(cd)
+}
+
+/// Relying-party expectations checked by [`verify_assertion_expected`].
+///
+/// [`verify_assertion`] only checks the authenticator data and the signature;
+/// a real RP must additionally match the ceremony it started (`type`,
+/// `origin`, `challenge`) and usually enforces UV and signature-counter
+/// monotonicity. Fields left as `None`/`false`/`0` skip that check.
+#[derive(Debug, Clone)]
+pub struct AssertionExpectation<'a> {
+    /// Relying party ID the assertion must be scoped to.
+    pub rp_id: &'a str,
+    /// Expected `clientDataJSON.origin` (e.g. `https://example.com`).
+    pub origin: Option<&'a str>,
+    /// Expected challenge bytes sent to the browser.
+    pub challenge: Option<&'a [u8]>,
+    /// Require the UV flag (user verification, e.g. onboard PIN).
+    pub require_uv: bool,
+    /// RP-tracked signature counter from the previous assertion for this
+    /// credential. `0` means "no previous assertion": clone detection is
+    /// skipped (a fresh authenticator reports 0 on registration).
+    pub last_sign_count: u32,
+}
+
+impl<'a> AssertionExpectation<'a> {
+    pub fn new(rp_id: &'a str) -> Self {
+        Self {
+            rp_id,
+            origin: None,
+            challenge: None,
+            require_uv: false,
+            last_sign_count: 0,
+        }
+    }
+
+    pub fn origin(mut self, origin: &'a str) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    pub fn challenge(mut self, challenge: &'a [u8]) -> Self {
+        self.challenge = Some(challenge);
+        self
+    }
+
+    pub fn require_uv(mut self, require_uv: bool) -> Self {
+        self.require_uv = require_uv;
+        self
+    }
+
+    pub fn last_sign_count(mut self, last_sign_count: u32) -> Self {
+        self.last_sign_count = last_sign_count;
+        self
+    }
+}
+
+/// Relying-party expectations checked by [`verify_registration`].
+#[derive(Debug, Clone)]
+pub struct RegistrationExpectation<'a> {
+    pub rp_id: &'a str,
+    /// Expected `clientDataJSON.origin`; `None` skips the check.
+    pub origin: Option<&'a str>,
+    /// Expected challenge bytes; `None` skips the check.
+    pub challenge: Option<&'a [u8]>,
+    /// Require the UV flag.
+    pub require_uv: bool,
+}
+
+impl<'a> RegistrationExpectation<'a> {
+    pub fn new(rp_id: &'a str) -> Self {
+        Self {
+            rp_id,
+            origin: None,
+            challenge: None,
+            require_uv: false,
+        }
+    }
+
+    pub fn origin(mut self, origin: &'a str) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    pub fn challenge(mut self, challenge: &'a [u8]) -> Self {
+        self.challenge = Some(challenge);
+        self
+    }
+
+    pub fn require_uv(mut self, require_uv: bool) -> Self {
+        self.require_uv = require_uv;
+        self
+    }
+}
+
 /// Outcome of a successful assertion verification.
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifiedAssertion {
@@ -553,31 +731,62 @@ pub struct VerifiedAssertion {
     pub user_verified: bool,
     pub sign_count: u32,
     pub rp_id_hash: String,
+    /// `clientDataJSON.type` (always `"webauthn.get"`).
+    pub client_data_type: String,
+    /// `clientDataJSON.origin`.
+    pub origin: String,
+    /// `clientDataJSON.challenge` (base64url).
+    pub challenge: String,
 }
 
-/// Verify a WebAuthn assertion: rpIdHash, UP flag, and the ES256 signature
-/// over `authenticatorData || SHA-256(clientDataJSON)`.
-pub fn verify_assertion(
-    rp_id: &str,
+/// Verify a WebAuthn assertion against the full relying-party policy:
+/// `clientDataJSON` type/origin/challenge, `rpIdHash`, UP flag, optional UV
+/// requirement, signature-counter monotonicity, and the ES256 signature over
+/// `authenticatorData || SHA-256(clientDataJSON)`.
+pub fn verify_assertion_expected(
     client_data_json: &[u8],
     authenticator_data: &[u8],
     signature: &[u8],
     cose_key: &[u8],
+    expected: &AssertionExpectation<'_>,
 ) -> Result<VerifiedAssertion, Error> {
+    let cd = check_client_data(
+        client_data_json,
+        "webauthn.get",
+        expected.origin,
+        expected.challenge,
+    )?;
+
     if authenticator_data.len() < 37 {
         return Err(Error::Protocol("authenticator data too short".into()));
     }
-    let expected_rp_hash = crypto::sha256(rp_id.as_bytes());
+    let expected_rp_hash = crypto::sha256(expected.rp_id.as_bytes());
     if authenticator_data[..32] != expected_rp_hash {
         return Err(Error::Protocol("rpIdHash mismatch".into()));
     }
     let flags = authenticator_data[32];
+    let user_present = flags & 0x01 != 0;
+    let user_verified = flags & 0x04 != 0;
+    if !user_present {
+        return Err(Error::Protocol("user presence flag (UP) is not set".into()));
+    }
+    if expected.require_uv && !user_verified {
+        return Err(Error::Protocol(
+            "user verification required but UV flag is not set".into(),
+        ));
+    }
     let sign_count = u32::from_be_bytes([
         authenticator_data[33],
         authenticator_data[34],
         authenticator_data[35],
         authenticator_data[36],
     ]);
+    if expected.last_sign_count != 0 && sign_count <= expected.last_sign_count {
+        return Err(Error::Protocol(format!(
+            "signCount did not increase ({sign_count} <= {}, possible cloned authenticator)",
+            expected.last_sign_count
+        )));
+    }
     let (x, y) = parse_cose_es256_key(cose_key)?;
     let client_data_hash = crypto::sha256(client_data_json);
     let mut msg = Vec::with_capacity(authenticator_data.len() + 32);
@@ -587,9 +796,102 @@ pub fn verify_assertion(
         return Err(Error::Protocol("assertion signature is invalid".into()));
     }
     Ok(VerifiedAssertion {
-        user_present: flags & 0x01 != 0,
-        user_verified: flags & 0x04 != 0,
+        user_present,
+        user_verified,
         sign_count,
         rp_id_hash: hex::encode(&authenticator_data[..32]),
+        client_data_type: cd.ty,
+        origin: cd.origin,
+        challenge: cd.challenge,
+    })
+}
+
+/// Verify a WebAuthn assertion: rpIdHash, UP flag and the ES256 signature.
+///
+/// Equivalent to [`verify_assertion_expected`] with only `rp_id` set; use the
+/// `_expected` form to also bind the assertion to the ceremony challenge,
+/// origin, UV requirement and signature counter.
+pub fn verify_assertion(
+    rp_id: &str,
+    client_data_json: &[u8],
+    authenticator_data: &[u8],
+    signature: &[u8],
+    cose_key: &[u8],
+) -> Result<VerifiedAssertion, Error> {
+    verify_assertion_expected(
+        client_data_json,
+        authenticator_data,
+        signature,
+        cose_key,
+        &AssertionExpectation::new(rp_id),
+    )
+}
+
+/// Outcome of a successful registration verification.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedRegistration {
+    pub fmt: String,
+    /// Credential ID (base64url).
+    pub credential_id: String,
+    /// COSE-encoded ES256 public key (base64url).
+    pub public_key_cose: String,
+    /// `SHA-256(rpId)` (hex).
+    pub rp_id_hash: String,
+    /// AAGUID (hex, 32 chars).
+    pub aaguid: String,
+    pub flags: u8,
+    pub user_present: bool,
+    pub user_verified: bool,
+    pub sign_count: u32,
+    /// `clientDataJSON.type` (always `"webauthn.create"`).
+    pub client_data_type: String,
+    /// `clientDataJSON.origin`.
+    pub origin: String,
+    /// `clientDataJSON.challenge` (base64url).
+    pub challenge: String,
+}
+
+/// Verify a WebAuthn registration (attestation object + clientDataJSON)
+/// against the RP's expectations: `webauthn.create`, origin, challenge,
+/// rpIdHash, UP flag, optional UV and the credential public key.
+pub fn verify_registration(
+    client_data_json: &[u8],
+    attestation_object: &[u8],
+    expected: &RegistrationExpectation<'_>,
+) -> Result<VerifiedRegistration, Error> {
+    let cd = check_client_data(
+        client_data_json,
+        "webauthn.create",
+        expected.origin,
+        expected.challenge,
+    )?;
+    let parsed = parse_attestation_object(attestation_object)?;
+    let expected_rp_hash = crypto::sha256(expected.rp_id.as_bytes());
+    if parsed.rp_id_hash != expected_rp_hash {
+        return Err(Error::Protocol("rpIdHash mismatch".into()));
+    }
+    let user_present = parsed.flags & 0x01 != 0;
+    let user_verified = parsed.flags & 0x04 != 0;
+    if !user_present {
+        return Err(Error::Protocol("user presence flag (UP) is not set".into()));
+    }
+    if expected.require_uv && !user_verified {
+        return Err(Error::Protocol(
+            "user verification required but UV flag is not set".into(),
+        ));
+    }
+    Ok(VerifiedRegistration {
+        fmt: parsed.fmt,
+        credential_id: b64url_encode(&parsed.credential_id),
+        public_key_cose: b64url_encode(&parsed.cose_key),
+        rp_id_hash: hex::encode(parsed.rp_id_hash),
+        aaguid: hex::encode(parsed.aaguid),
+        flags: parsed.flags,
+        user_present,
+        user_verified,
+        sign_count: parsed.sign_count,
+        client_data_type: cd.ty,
+        origin: cd.origin,
+        challenge: cd.challenge,
     })
 }

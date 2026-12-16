@@ -22,10 +22,17 @@ host transports.
   `serialize → vault.dat.tmp (mode 0600, fsync) → rename → fsync(parent dir)`.
   Secrets (`key`, `committed`, `pending`) are zeroized on `Drop`.
 - **`platform`** — `DesktopPlatform` implements `librekey_core::platform::Platform`
-  (`fill_random`, `set_prompt`, `poll_user`). `PresenceMode` selects the policy:
-  `Auto` confirms touch prompts immediately, `Deny` always declines,
+  (`fill_random`, `set_prompt`, `poll_user`). `PresenceMode` selects the touch
+  policy: `Auto` confirms touch prompts immediately, `Deny` always declines,
   `Interactive` waits for a `PresenceSignal` (shared `AtomicBool`/`AtomicU8`)
   that a UI thread — the CLI's stdin prompt or a test — approves or cancels.
+  `Prompt::Pin` (onboard PIN) is exposed on the same `PresenceSignal`:
+  `pin_request() -> Option<PinRequest { purpose, retries_left, min_len, max_len }>`,
+  `submit_pin(&[u8])` and `cancel_pin()`; `DesktopPlatform::poll_user` turns a
+  submitted PIN into `UserEvent::Pin(PinInput::Entered | Cancel)`. The CLI
+  spawns a responder thread (`librepass-cli/src/pin_prompt.rs`) that answers
+  either from `--pin` / `LIBREPASS_PIN` or by prompting on the terminal (hidden
+  input on a TTY, one line per prompt otherwise).
 - **`device`** — `Device<P: Platform = DesktopPlatform>` wraps
   `librekey_core::router::Router<FileStorage, P>`. The platform is a type
   parameter so the simulator (or any other board/UI) can plug in its own
@@ -44,8 +51,20 @@ host transports.
 - **`webauthn`** — builds `clientDataJSON`, calls makeCredential/getAssertion
   through the device and returns browser-shaped results:
   `Registration::to_json_value()`, `Assertion::to_json_value()`,
-  `parse_attestation_object`, `parse_cose_es256_key` and `verify_assertion`
-  (rpIdHash + ES256 signature over `authData || SHA-256(clientDataJSON)`).
+  `parse_attestation_object`, `parse_cose_es256_key`.
+  - `login_all()` follows `numberOfCredentials` with
+    `authenticatorGetNextAssertion` (0x08, empty CBOR map `0xa0`) to return
+    every assertion a discoverable login matches; `login()` returns the first.
+  - RP-policy verification: `verify_assertion_expected(.., &AssertionExpectation)`
+    checks `clientDataJSON` (`type == "webauthn.get"`, `crossOrigin`,
+    optional `origin` and `challenge`), `rpIdHash`, the UP flag, optional
+    UV requirement, signature-counter monotonicity (`last_sign_count`, 0 =
+    first use) and the ES256 signature over
+    `authData || SHA-256(clientDataJSON)`; `verify_assertion(rp_id, ..)` is
+    the rpIdHash + signature subset. `verify_registration(..,
+    &RegistrationExpectation)` checks `webauthn.create`, origin, challenge,
+    rpIdHash, UP/UV and returns the parsed attestation (`fmt`, credential ID,
+    COSE key, AAGUID, flags).
 - **`info`** — parses `authenticatorGetInfo` responses into `DeviceInfo`.
 - **`cbor`** — a small owned CBOR value tree (`Value`) used to decode CTAP2
   responses; encoding goes through `librekey_core::cbor::Writer`.
@@ -175,10 +194,15 @@ using the same board-UI logic as LibreKey's firmware and `librekey-ui` crate.
       `clientDataJSON` plus its `origin` and `challenge`;
     - `SignedIn(AssertionOutcome)`: `credentialId`, user, flags, signature
       length, `clientDataJSON`/`origin`/`challenge`, and the result of
-      `verify_assertion` (`VerifiedInfo { user_present, user_verified,
-      sign_count, rp_id_hash }` or the failure text). The credential public key
-      is rebuilt as a COSE_Key from the stored P-256 scalar
-      (`crypto::public_key_xy`) and checked against the assertion;
+      `verify_assertion_expected` (`VerifiedInfo { user_present,
+      user_verified, sign_count, rp_id_hash }` or the failure text). Each
+      ceremony generates a fresh 32-byte challenge, the expectation binds
+      `rp`/origin/challenge/UV requirement, and the device thread tracks the
+      RP-side last signCount per credential (`rp_sign_counts`) so a
+      non-increasing counter is reported as a verification failure. The
+      credential public key is rebuilt as a COSE_Key from the stored P-256
+      scalar (`crypto::public_key_xy`); registrations are checked with
+      `verify_registration`;
     - `Failed { kind, message }` for refused/failed ceremonies;
   - keeps `SimStatus { cred_count, resident_count, pin_set, uv_internal,
     pin_retries, credentials }` up to date; `credentials` lists each stored

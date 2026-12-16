@@ -162,3 +162,21 @@ Override with `--data-dir` or `LIBREPASS_DATA_DIR`. The vault is stored as
 Presence mode is per command (`--presence`) and defaults to `auto` for the
 simulation commands and `ask` for `run` (with `--transport tcp` the prompt
 appears on the daemon's controlling terminal).
+## Onboard PIN prompts
+
+`Prompt::Pin` (onboard PIN, `uv = true` with the vault in onboard PIN mode —
+see `librepass pin onboard`) is answered on every OS by a CLI responder
+thread:
+
+* with `--pin PIN` or `LIBREPASS_PIN`, the configured PIN answers each prompt
+  (`SetFirst` and `ConfirmNew` both receive it, so provisioning works
+  non-interactively);
+* otherwise the prompt is printed on stderr and the PIN is read without echo
+  when stdin is a TTY (`rpassword`: termios on Unix, console mode on Windows),
+  or one line per prompt when stdin is piped (`librepass pin change` can be
+  scripted this way).
+
+Under `run --presence ask` the touch prompt and the PIN prompt share stdin; the
+presence thread releases the stdin lock between reads so both respond in the
+same daemon session. Without `--pin`, PIN prompts on a daemon need a terminal
+attached to its stdin.

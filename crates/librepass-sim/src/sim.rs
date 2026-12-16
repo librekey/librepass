@@ -27,7 +27,8 @@ use librekey_core::cbor::Writer;
 use librekey_core::crypto;
 use librekey_core::state::State;
 use librepass_core::webauthn::{
-    self, Assertion, AssertionOptions, RegistrationOptions, verify_assertion,
+    self, Assertion, AssertionExpectation, AssertionOptions, RegistrationExpectation,
+    RegistrationOptions, verify_assertion_expected, verify_registration,
 };
 use librepass_core::{Device, Error, FileStorage};
 
@@ -303,9 +304,18 @@ fn encode_es256_cose(x: &[u8; 32], y: &[u8; 32]) -> Result<Vec<u8>, Error> {
 }
 
 /// Play the relying party: look the credential up in the vault, rebuild its
-/// COSE public key from the stored P-256 scalar and verify the assertion
-/// (`rpIdHash`, UP flag and the ES256 signature over `authData || SHA-256(clientDataJSON)`).
-fn verify_login(state: &State, rp_id: &str, a: &Assertion) -> Result<VerifiedInfo, String> {
+/// COSE public key from the stored P-256 scalar and run the full RP-side
+/// verification — ceremony challenge, origin, rpIdHash, signature, UP/UV flags
+/// and signature-counter monotonicity against the RP-tracked counter.
+fn verify_login(
+    state: &State,
+    rp_id: &str,
+    origin: &str,
+    challenge: &[u8],
+    require_uv: bool,
+    last_sign_count: u32,
+    a: &Assertion,
+) -> Result<VerifiedInfo, String> {
     let index = state
         .find_by_cred_id(&a.credential_id)
         .ok_or_else(|| "credential not found in the vault".to_string())?;
@@ -313,12 +323,16 @@ fn verify_login(state: &State, rp_id: &str, a: &Assertion) -> Result<VerifiedInf
     let (x, y) = crypto::public_key_xy(&cred.private_key)
         .map_err(|e| format!("public key derivation failed: {e:?}"))?;
     let cose = encode_es256_cose(&x, &y).map_err(|e| e.to_string())?;
-    let verified = verify_assertion(
-        rp_id,
+    let verified = verify_assertion_expected(
         &a.client_data_json,
         &a.authenticator_data,
         &a.signature,
         &cose,
+        &AssertionExpectation::new(rp_id)
+            .origin(origin)
+            .challenge(challenge)
+            .require_uv(require_uv)
+            .last_sign_count(last_sign_count),
     )
     .map_err(|e| e.to_string())?;
     Ok(VerifiedInfo {
@@ -333,6 +347,7 @@ fn run_command(
     device: &mut Device<SimPlatform>,
     cmd: SimCommand,
     rp_names: &mut HashMap<[u8; 32], String>,
+    rp_sign_counts: &mut HashMap<Vec<u8>, u32>,
     tx: &Sender<SimEvent>,
 ) {
     match cmd {
@@ -360,8 +375,38 @@ fn run_command(
             opts.user_name = user.clone();
             opts.user_display_name = user.clone();
             opts.user_verification = require_uv;
+            let challenge = match webauthn::random_challenge() {
+                Ok(c) => c,
+                Err(e) => {
+                    log(tx, LogLevel::Err, format!("Registration failed: {e}"));
+                    let _ = tx.send(SimEvent::Ceremony(CeremonyResult::Failed {
+                        kind: CeremonyKind::Register,
+                        message: e.to_string(),
+                    }));
+                    return;
+                }
+            };
+            opts.challenge = challenge.clone();
+            let origin = opts.origin.clone();
             match webauthn::register(device, &opts) {
                 Ok(reg) => {
+                    // RP-side registration verification (silent on success; a
+                    // failure here would mean the authenticator misbehaved).
+                    if let Err(e) = verify_registration(
+                        &reg.client_data_json,
+                        &reg.attestation_object,
+                        &RegistrationExpectation::new(&rp)
+                            .origin(&origin)
+                            .challenge(&challenge)
+                            .require_uv(require_uv),
+                    ) {
+                        log(
+                            tx,
+                            LogLevel::Err,
+                            format!("RP registration verification failed: {e}"),
+                        );
+                    }
+                    rp_sign_counts.insert(reg.credential_id.clone(), reg.sign_count);
                     log(
                         tx,
                         LogLevel::Ok,
@@ -421,16 +466,43 @@ fn run_command(
             );
             let mut opts = AssertionOptions::new(rp.clone());
             opts.user_verification = require_uv;
+            let challenge = match webauthn::random_challenge() {
+                Ok(c) => c,
+                Err(e) => {
+                    log(tx, LogLevel::Err, format!("Sign-in failed: {e}"));
+                    let _ = tx.send(SimEvent::Ceremony(CeremonyResult::Failed {
+                        kind: CeremonyKind::SignIn,
+                        message: e.to_string(),
+                    }));
+                    return;
+                }
+            };
+            opts.challenge = challenge.clone();
+            let origin = opts.origin.clone();
             match webauthn::login(device, &opts) {
                 Ok(a) => {
                     let user = a
                         .user_name
                         .clone()
                         .unwrap_or_else(|| "(resident)".to_string());
-                    let verified = verify_login(device.engine().state(), &rp, &a);
+                    let last_count = rp_sign_counts.get(&a.credential_id).copied().unwrap_or(0);
+                    let verified = verify_login(
+                        device.engine().state(),
+                        &rp,
+                        &origin,
+                        &challenge,
+                        require_uv,
+                        last_count,
+                        &a,
+                    );
+                    if let Ok(v) = &verified {
+                        // The RP stores the latest counter and requires every
+                        // future assertion to report a strictly larger one.
+                        rp_sign_counts.insert(a.credential_id.clone(), v.sign_count);
+                    }
                     let verify_note = match &verified {
                         Ok(v) => format!(
-                            " · RP verified ✓ (signature, rpIdHash, UP={}{}, signCount {})",
+                            " · RP verified ✓ (signature, rpIdHash, challenge, origin, UP={}{}, signCount {})",
                             v.user_present,
                             if v.user_verified { ", UV" } else { "" },
                             v.sign_count
@@ -538,6 +610,7 @@ fn device_loop(
 ) {
     let mut last_status: Option<SimStatus> = None;
     let mut rp_names: HashMap<[u8; 32], String> = HashMap::new();
+    let mut rp_sign_counts: HashMap<Vec<u8>, u32> = HashMap::new();
     loop {
         // 1. Run queued operations (each blocks until the user answers or it
         //    completes; prompts are driven through the platform's shared keys).
@@ -545,7 +618,7 @@ fn device_loop(
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
                     let mut dev = lock_device(&device);
-                    run_command(&mut dev, cmd, &mut rp_names, &tx);
+                    run_command(&mut dev, cmd, &mut rp_names, &mut rp_sign_counts, &tx);
                     publish_status(&dev, &rp_names, &mut last_status, &tx);
                 }
                 Err(TryRecvError::Empty) => break,

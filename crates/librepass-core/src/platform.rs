@@ -12,7 +12,19 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use librekey_core::platform::{Operation, Platform, Prompt, UserEvent};
+use librekey_core::platform::{
+    Operation, PinBuffer, PinInput, PinPurpose, Platform, Prompt, UserEvent,
+};
+
+/// Onboard PIN prompt currently shown by the authenticator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinRequest {
+    pub purpose: PinPurpose,
+    /// Remaining PIN retries (only meaningful for [`PinPurpose::Verify`]).
+    pub retries_left: u8,
+    pub min_len: u8,
+    pub max_len: u8,
+}
 
 /// How the software authenticator answers touch prompts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +53,8 @@ pub struct PresenceSignal {
     waiting: AtomicBool,
     decision: AtomicU8,
     request: Mutex<String>,
+    pin_request: Mutex<Option<PinRequest>>,
+    pin_input: Mutex<Option<PinInput>>,
 }
 
 impl Default for PresenceSignal {
@@ -55,6 +69,8 @@ impl PresenceSignal {
             waiting: AtomicBool::new(false),
             decision: AtomicU8::new(DECISION_NONE),
             request: Mutex::new(String::new()),
+            pin_request: Mutex::new(None),
+            pin_input: Mutex::new(None),
         }
     }
 
@@ -65,10 +81,7 @@ impl PresenceSignal {
 
     /// Description of the current request (operation, RP, user).
     pub fn request_text(&self) -> String {
-        self.request
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.request.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Approve the pending operation.
@@ -81,10 +94,69 @@ impl PresenceSignal {
         self.decision.store(DECISION_CANCEL, Ordering::SeqCst);
     }
 
-    /// Drop any unconsumed decision and request.
+    /// Drop any unconsumed decision, request and pending PIN input.
     pub fn reset(&self) {
         self.decision.store(DECISION_NONE, Ordering::SeqCst);
         self.waiting.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.pin_request.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.pin_input.lock() {
+            *g = None;
+        }
+    }
+
+    /// The onboard PIN prompt the authenticator is waiting for, if any.
+    pub fn pin_request(&self) -> Option<PinRequest> {
+        *self.pin_request.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// True while the authenticator is waiting for onboard PIN entry.
+    pub fn pin_waiting(&self) -> bool {
+        self.pin_request().is_some()
+    }
+
+    /// Answer the pending PIN prompt with `pin`. Returns `false` (and leaves
+    /// the prompt pending) when the PIN exceeds the 63-byte buffer.
+    pub fn submit_pin(&self, pin: &[u8]) -> bool {
+        match PinBuffer::new(pin) {
+            Some(buf) => {
+                *self.pin_input.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(PinInput::Entered(buf));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cancel the pending PIN prompt.
+    pub fn cancel_pin(&self) {
+        *self.pin_input.lock().unwrap_or_else(|e| e.into_inner()) = Some(PinInput::Cancel);
+    }
+
+    fn set_pin_request(&self, request: PinRequest) {
+        if let Ok(mut g) = self.pin_request.lock() {
+            *g = Some(request);
+        }
+    }
+
+    fn clear_pin_request(&self) {
+        if let Ok(mut g) = self.pin_request.lock() {
+            *g = None;
+        }
+    }
+
+    fn clear_pin_input(&self) {
+        if let Ok(mut g) = self.pin_input.lock() {
+            *g = None;
+        }
+    }
+
+    fn take_pin_input(&self) -> Option<PinInput> {
+        self.pin_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     fn set_request(&self, text: String) {
@@ -144,11 +216,7 @@ impl DesktopPlatform {
     }
 }
 
-fn describe_touch(
-    operation: Operation,
-    rp_id: Option<&str>,
-    user_name: Option<&str>,
-) -> String {
+fn describe_touch(operation: Operation, rp_id: Option<&str>, user_name: Option<&str>) -> String {
     let action = match operation {
         Operation::MakeCredential => "create a passkey",
         Operation::GetAssertion => "sign in",
@@ -175,6 +243,8 @@ impl Platform for DesktopPlatform {
             Prompt::None => {
                 self.prompt = PromptState::None;
                 self.signal.clear_request();
+                self.signal.clear_pin_request();
+                self.signal.clear_pin_input();
             }
             Prompt::Touch {
                 operation,
@@ -183,17 +253,32 @@ impl Platform for DesktopPlatform {
                 ..
             } => {
                 self.prompt = PromptState::Touch;
+                self.signal.clear_pin_request();
                 // A fresh prompt must never inherit a stale decision from an
                 // earlier (e.g. timed-out) request.
                 self.signal.clear_decision();
-                self.signal.set_request(describe_touch(operation, rp_id, user_name));
+                self.signal
+                    .set_request(describe_touch(operation, rp_id, user_name));
             }
-            Prompt::Pin { .. } => {
-                // Onboard PIN entry is not exposed by the desktop simulator;
-                // the authenticator runs in clientPIN mode (uv requests are
-                // rejected with CTAP2_ERR_PIN_NOT_SET / PIN_REQUIRED).
+            Prompt::Pin {
+                purpose,
+                retries_left,
+                min_len,
+                max_len,
+                ..
+            } => {
+                // Onboard PIN entry: the UI/CLI observes
+                // `PresenceSignal::pin_request` and answers with
+                // `submit_pin` / `cancel_pin`.
                 self.prompt = PromptState::Pin;
-                self.signal.set_request("enter the authenticator PIN (not supported by this UI)".into());
+                self.signal.clear_request();
+                self.signal.clear_pin_input();
+                self.signal.set_pin_request(PinRequest {
+                    purpose,
+                    retries_left,
+                    min_len,
+                    max_len,
+                });
             }
         }
     }
@@ -207,6 +292,13 @@ impl Platform for DesktopPlatform {
                 DECISION_CANCEL => UserEvent::Cancel,
                 _ => UserEvent::None,
             },
+            // PIN prompts are answered the same way regardless of the touch
+            // presence mode: only an explicit submit/cancel produces an event.
+            (_, PromptState::Pin) => match self.signal.take_pin_input() {
+                Some(PinInput::Entered(buf)) => UserEvent::Pin(PinInput::Entered(buf)),
+                Some(PinInput::Cancel) => UserEvent::Pin(PinInput::Cancel),
+                None => UserEvent::None,
+            },
             _ => UserEvent::None,
         }
     }
@@ -215,11 +307,12 @@ impl Platform for DesktopPlatform {
 /// Spawn a background thread that turns terminal input into presence
 /// decisions for `signal`: **Enter** approves, `no`/`n`/`cancel` declines.
 /// On end-of-file no decisions are produced (operations time out).
+///
+/// The stdin lock is only held for the duration of one read so that a PIN
+/// responder thread can share the terminal for `Prompt::Pin`.
 pub fn spawn_stdin_presence(signal: Arc<PresenceSignal>) {
     std::thread::spawn(move || {
         use std::io::{BufRead, Write};
-        let stdin = std::io::stdin();
-        let mut lines = stdin.lock().lines();
         let mut eof = false;
         loop {
             if !eof && signal.is_waiting() {
@@ -235,8 +328,18 @@ pub fn spawn_stdin_presence(signal: Arc<PresenceSignal>) {
                     request
                 );
                 let _ = std::io::stderr().flush();
-                match lines.next() {
-                    Some(Ok(line)) => {
+                let mut line = String::new();
+                let read = {
+                    let stdin = std::io::stdin();
+                    let mut lock = stdin.lock();
+                    lock.read_line(&mut line)
+                };
+                match read {
+                    Ok(0) | Err(_) => {
+                        eof = true;
+                        let _ = writeln!(std::io::stderr());
+                    }
+                    Ok(_) => {
                         let answer = line.trim().to_ascii_lowercase();
                         if answer == "no" || answer == "n" || answer == "cancel" {
                             signal.cancel();
@@ -251,10 +354,6 @@ pub fn spawn_stdin_presence(signal: Arc<PresenceSignal>) {
                             }
                             std::thread::sleep(Duration::from_millis(5));
                         }
-                    }
-                    Some(Err(_)) | None => {
-                        eof = true;
-                        let _ = writeln!(std::io::stderr());
                     }
                 }
             } else {

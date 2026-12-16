@@ -73,7 +73,18 @@ export LIBREPASS_PASSPHRASE='correct horse battery staple'
 librepass register --rp-id example.com --user-id alice --rp-name Example > reg.json
 librepass login --rp-id example.com > login.json
 librepass verify-assertion --rp-id example.com \
-    --cose-key "$(jq -r .publicKeyCose reg.json)" --assertion login.json
+    --cose-key "$(jq -r .publicKeyCose reg.json)" --assertion login.json \
+    --origin https://example.com
+
+# 2b. User verification (uv=true) with an onboard PIN
+librepass pin onboard                       # switch the vault to onboard PIN mode
+librepass register --rp-id example.com --user-id alice --uv --pin 1234 > reg.json
+librepass login --rp-id example.com --uv --pin 1234 > login.json
+librepass verify-registration --registration reg.json --rp-id example.com --require-uv
+librepass verify-assertion --rp-id example.com --cose-key "$(jq -r .publicKeyCose reg.json)" \
+    --assertion login.json --require-uv
+# without --pin / LIBREPASS_PIN the PIN prompts on the terminal (hidden input);
+# `librepass pin change` asks for current, new and repeated PIN
 
 # 3. Inspect the vault
 librepass list
@@ -117,16 +128,27 @@ SimpleWebAuthn, py_webauthn or webauthn-rs.
 | `remove <credential-id>` | Delete one credential (hex or base64url) |
 | `reset [--yes]` | Wipe the vault and reset the authenticator |
 | `vault status` / `vault encrypt` | Inspect the vault / encrypt a plaintext vault |
-| `register …` | Simulate `navigator.credentials.create()` (makeCredential) |
-| `login …` | Simulate `navigator.credentials.get()` (getAssertion) |
-| `verify-assertion …` | Verify a login assertion against the COSE key |
+| `register …` | Simulate `navigator.credentials.create()` (makeCredential); `--uv`, auto `excludeList`, `--no-exclude` |
+| `login …` | Simulate `navigator.credentials.get()` (getAssertion); `--uv`, `--credential-id ID`, `--all` (getNextAssertion loop) |
+| `verify-assertion …` | Verify an assertion against RP policy (`--challenge`, `--origin`, `--require-uv`, `--last-sign-count`) and the COSE key |
+| `verify-registration …` | Verify a registration (attestation + clientDataJSON) against RP policy |
+| `pin status` / `pin onboard` / `pin client` / `pin change` | Inspect onboard PIN state / switch UV mode / change the onboard PIN |
 | `demo` | Register → login → verify on a temporary vault |
 | `run [--transport hid\|tcp] [--listen addr] [--presence ask\|auto\|deny]` | Run the authenticator daemon |
 | `doctor` | Check data dir, vault and virtual HID availability |
 
-Global options: `--data-dir DIR` (env `LIBREPASS_DATA_DIR`) and
-`--passphrase PW` (env `LIBREPASS_PASSPHRASE`). When the vault is encrypted and
-no passphrase is supplied, the CLI prompts on a terminal.
+Global options: `--data-dir DIR` (env `LIBREPASS_DATA_DIR`), `--passphrase PW`
+(env `LIBREPASS_PASSPHRASE`) and `--pin PIN` (env `LIBREPASS_PIN`, answers
+onboard PIN prompts non-interactively). When the vault is encrypted and no
+passphrase is supplied, the CLI prompts on a terminal.
+
+`--uv` requires onboard PIN mode (`librepass pin onboard`): the first `--uv`
+registration provisions the PIN (`SetFirst` → `ConfirmNew`, like the
+simulator), later UV ceremonies verify it; failures consume the retry counter.
+RP-side verification with `verify-assertion` / `verify-registration` checks
+`clientDataJSON` type, challenge and origin, `rpIdHash`, UP/UV flags, the
+ES256 signature and (with `--last-sign-count`) signature-counter
+monotonicity.
 
 Default vault locations:
 
@@ -162,10 +184,15 @@ The window has two halves:
       (UP / UV / AT, signCount, attestation `fmt`), `rpIdHash`,
       `clientDataJSON` summary (type + origin) and the fresh `challenge`;
     - *assertion*: `credentialId`, user, `authData` flags, `clientDataJSON`
-      summary + `challenge`, and the **RP verification** (`verify_assertion`:
-      ES256 signature, `rpIdHash`, UP/UV flags, signCount) shown as
+      summary + `challenge`, and the **RP verification**
+      (`verify_assertion_expected`: the ceremony challenge and origin the RP
+      sent, `rpIdHash`, UP/UV policy, signature-counter monotonicity against
+      the RP-tracked counter, and the ES256 signature) shown as
       `VERIFIED · UV ✓` / `VERIFIED · no UV` / `INVALID ✗`; failures show up as
       `FAILED ✗` with the CTAP error text.
+    - each ceremony generates a fresh 32-byte challenge and the RP tracks the
+      last signCount per credential, so replay/regression would be reported as
+      `INVALID ✗`.
   - **Passkeys in vault** — the stored credentials (RP ID resolved when used in
     this session, user name, credential ID prefix, resident flag, credProtect
     level, sign count) with a per-row **remove** action that deletes the
@@ -219,7 +246,11 @@ flow; the mode is persisted in the vault.
 
 ```rust
 use librepass_core::{Device, PresenceMode};
-use librepass_core::webauthn::{register, login, verify_assertion, RegistrationOptions, AssertionOptions};
+use librepass_core::webauthn::{
+    register, login, login_all, verify_assertion, verify_assertion_expected,
+    verify_registration, AssertionExpectation, RegistrationExpectation,
+    RegistrationOptions, AssertionOptions,
+};
 
 let mut device = Device::open("vault.dat".as_ref(), Some("passphrase"), PresenceMode::Auto)?;
 let reg = register(&mut device, &RegistrationOptions::new("example.com", "alice"))?;

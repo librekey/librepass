@@ -9,8 +9,9 @@ use librepass_core::error::{DeviceError, Error};
 use librepass_core::info::DeviceInfo;
 use librepass_core::platform::PresenceMode;
 use librepass_core::webauthn::{
-    login, parse_attestation_object, parse_cose_es256_key, register, verify_assertion,
-    AssertionOptions, RegistrationOptions,
+    AssertionExpectation, AssertionOptions, RegistrationExpectation, RegistrationOptions, login,
+    login_all, parse_attestation_object, parse_cose_es256_key, register, verify_assertion,
+    verify_assertion_expected, verify_registration,
 };
 use librepass_core::{b64url_decode, b64url_encode};
 
@@ -77,7 +78,10 @@ fn register_login_verify_roundtrip() {
     assert!(verified.user_present);
     assert!(!verified.user_verified);
     assert_eq!(verified.sign_count, 1);
-    assert_eq!(verified.rp_id_hash, hex::encode(librekey_core::crypto::sha256(b"example.com")));
+    assert_eq!(
+        verified.rp_id_hash,
+        hex::encode(librekey_core::crypto::sha256(b"example.com"))
+    );
 
     // Second login with allowCredentials: sign counter increments.
     let mut opts = AssertionOptions::new("example.com");
@@ -95,36 +99,42 @@ fn register_login_verify_roundtrip() {
     assert_eq!(verified2.sign_count, 2);
 
     // Verification failures: wrong RP, tampered signature, wrong key.
-    assert!(verify_assertion(
-        "evil.example",
-        &second.client_data_json,
-        &second.authenticator_data,
-        &second.signature,
-        &registration.public_key_cose,
-    )
-    .is_err());
+    assert!(
+        verify_assertion(
+            "evil.example",
+            &second.client_data_json,
+            &second.authenticator_data,
+            &second.signature,
+            &registration.public_key_cose,
+        )
+        .is_err()
+    );
     let mut bad_sig = second.signature.clone();
     bad_sig[10] ^= 0xFF;
-    assert!(verify_assertion(
-        "example.com",
-        &second.client_data_json,
-        &second.authenticator_data,
-        &bad_sig,
-        &registration.public_key_cose,
-    )
-    .is_err());
+    assert!(
+        verify_assertion(
+            "example.com",
+            &second.client_data_json,
+            &second.authenticator_data,
+            &bad_sig,
+            &registration.public_key_cose,
+        )
+        .is_err()
+    );
     let mut wrong_cose = registration.public_key_cose.clone();
     // Flip a byte inside the x coordinate (near the end of the COSE map).
     let n = wrong_cose.len();
     wrong_cose[n - 5] ^= 0x01;
-    assert!(verify_assertion(
-        "example.com",
-        &second.client_data_json,
-        &second.authenticator_data,
-        &second.signature,
-        &wrong_cose,
-    )
-    .is_err());
+    assert!(
+        verify_assertion(
+            "example.com",
+            &second.client_data_json,
+            &second.authenticator_data,
+            &second.signature,
+            &wrong_cose,
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -164,7 +174,8 @@ fn browser_shaped_json_matches_verification() {
     assert_eq!(user_handle, b"bob-42");
     let client: serde_json::Value = serde_json::from_slice(&cdj).unwrap();
     assert_eq!(client["type"], "webauthn.get");
-    verify_assertion("example.com", &cdj, &auth_data, &signature, &cose).expect("json assertion verifies");
+    verify_assertion("example.com", &cdj, &auth_data, &signature, &cose)
+        .expect("json assertion verifies");
 }
 
 #[test]
@@ -179,7 +190,8 @@ fn credentials_persist_across_device_restarts() {
 
     // Fresh process / fresh Device: state is reloaded from the vault.
     let mut device = Device::open(&path, Some("pw"), PresenceMode::Auto).unwrap();
-    let assertion = login(&mut device, &AssertionOptions::new("example.com")).expect("login after restart");
+    let assertion =
+        login(&mut device, &AssertionOptions::new("example.com")).expect("login after restart");
     assert_eq!(assertion.credential_id, registration.credential_id);
     assert_eq!(assertion.sign_count, 1);
     verify_assertion(
@@ -249,7 +261,11 @@ fn cred_protect_levels_are_enforced() {
     let level2 = register(&mut device, &opts).unwrap();
 
     let err = login(&mut device, &AssertionOptions::new("protected.example")).unwrap_err();
-    assert_eq!(ctap_code(err), Some(0x2E), "level 2 hidden from discoverable login");
+    assert_eq!(
+        ctap_code(err),
+        Some(0x2E),
+        "level 2 hidden from discoverable login"
+    );
 
     let mut allow = AssertionOptions::new("protected.example");
     allow.allow_credentials = Some(vec![level2.credential_id.clone()]);
@@ -272,7 +288,11 @@ fn presence_policy_deny_refuses_operations() {
     let path = dir.path().join("vault.dat");
     let mut device = Device::open(&path, None, PresenceMode::Deny).unwrap();
 
-    let err = register(&mut device, &RegistrationOptions::new("example.com", "alice-1")).unwrap_err();
+    let err = register(
+        &mut device,
+        &RegistrationOptions::new("example.com", "alice-1"),
+    )
+    .unwrap_err();
     let code = ctap_code(err).expect("CTAP error from deny policy");
     assert!(
         code == 0x27 || code == 0x2F,
@@ -297,7 +317,10 @@ fn interactive_presence_can_approve_and_cancel() {
     let approver = std::thread::spawn(move || {
         for _ in 0..2000 {
             if signal.is_waiting() {
-                assert!(!signal.request_text().is_empty(), "request describes the operation");
+                assert!(
+                    !signal.request_text().is_empty(),
+                    "request describes the operation"
+                );
                 assert!(signal.request_text().contains("example.com"));
                 signal.approve();
                 return;
@@ -306,8 +329,11 @@ fn interactive_presence_can_approve_and_cancel() {
         }
         panic!("device never asked for confirmation");
     });
-    let registration = register(&mut device, &RegistrationOptions::new("example.com", "alice-1"))
-        .expect("approved registration");
+    let registration = register(
+        &mut device,
+        &RegistrationOptions::new("example.com", "alice-1"),
+    )
+    .expect("approved registration");
     approver.join().unwrap();
 
     // Cancel the login: the operation is aborted with KEEPALIVE_CANCEL.
@@ -338,7 +364,8 @@ fn interactive_presence_can_approve_and_cancel() {
         }
         panic!("device never asked for confirmation");
     });
-    let assertion = login(&mut device, &AssertionOptions::new("example.com")).expect("approved login");
+    let assertion =
+        login(&mut device, &AssertionOptions::new("example.com")).expect("approved login");
     approver.join().unwrap();
     assert_eq!(assertion.credential_id, registration.credential_id);
 }
@@ -348,10 +375,18 @@ fn resident_credential_store_is_bounded() {
     let (_dir, mut device) = demo_device();
     let mut ids = Vec::new();
     for i in 0..16 {
-        let r = register(&mut device, &RegistrationOptions::new("example.com", format!("user-{i}"))).unwrap();
+        let r = register(
+            &mut device,
+            &RegistrationOptions::new("example.com", format!("user-{i}")),
+        )
+        .unwrap();
         ids.push(r.credential_id);
     }
-    let err = register(&mut device, &RegistrationOptions::new("example.com", "one-too-many")).unwrap_err();
+    let err = register(
+        &mut device,
+        &RegistrationOptions::new("example.com", "one-too-many"),
+    )
+    .unwrap_err();
     assert_eq!(ctap_code(err), Some(0x28), "CTAP2_ERR_KEY_STORE_FULL");
 
     // Still usable after the failure.
@@ -378,4 +413,333 @@ fn get_info_reports_expected_capabilities() {
     // The JSON serialization of DeviceInfo is stable and parseable.
     let json = serde_json::to_value(&info).unwrap();
     assert_eq!(json["versions"][0], "FIDO_2_0");
+}
+// ---------------------------------------------------------------------------
+// RP policy verification & multi-credential assertions
+// ---------------------------------------------------------------------------
+
+fn assertion_err(result: Result<impl std::fmt::Debug, Error>) -> String {
+    match result {
+        Ok(v) => panic!("expected verification failure, got {v:?}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn assertion_expectation_binds_challenge_origin_uv_and_counter() {
+    let (_dir, mut device) = demo_device();
+    let registration = reg(&mut device, "example.com", "alice-1");
+
+    let challenge = b"rp-challenge-0123456789abcdef".to_vec();
+    let mut opts = AssertionOptions::new("example.com");
+    opts.challenge = challenge.clone();
+    let first = login(&mut device, &opts).expect("login");
+
+    let ok = verify_assertion_expected(
+        &first.client_data_json,
+        &first.authenticator_data,
+        &first.signature,
+        &registration.public_key_cose,
+        &AssertionExpectation::new("example.com")
+            .origin("https://example.com")
+            .challenge(&challenge),
+    )
+    .expect("assertion satisfies RP policy");
+    assert!(ok.user_present);
+    assert!(!ok.user_verified);
+    assert_eq!(ok.sign_count, 1);
+    assert_eq!(ok.client_data_type, "webauthn.get");
+    assert_eq!(ok.origin, "https://example.com");
+    assert_eq!(ok.challenge, b64url_encode(&challenge));
+
+    // Wrong challenge.
+    let err = assertion_err(verify_assertion_expected(
+        &first.client_data_json,
+        &first.authenticator_data,
+        &first.signature,
+        &registration.public_key_cose,
+        &AssertionExpectation::new("example.com").challenge(b"another-challenge"),
+    ));
+    assert!(err.contains("challenge mismatch"), "{err}");
+
+    // Wrong origin.
+    let err = assertion_err(verify_assertion_expected(
+        &first.client_data_json,
+        &first.authenticator_data,
+        &first.signature,
+        &registration.public_key_cose,
+        &AssertionExpectation::new("example.com").origin("https://evil.example"),
+    ));
+    assert!(err.contains("origin mismatch"), "{err}");
+
+    // UV required but the assertion was made without verification.
+    let err = assertion_err(verify_assertion_expected(
+        &first.client_data_json,
+        &first.authenticator_data,
+        &first.signature,
+        &registration.public_key_cose,
+        &AssertionExpectation::new("example.com").require_uv(true),
+    ));
+    assert!(err.contains("UV"), "{err}");
+
+    // Wrong ceremony type (a registration clientData is not an assertion).
+    let err = assertion_err(verify_assertion_expected(
+        &registration.client_data_json,
+        &first.authenticator_data,
+        &first.signature,
+        &registration.public_key_cose,
+        &AssertionExpectation::new("example.com"),
+    ));
+    assert!(err.contains("webauthn.get"), "{err}");
+
+    // Signature counter must strictly increase once the RP has a baseline.
+    let second = login(&mut device, &AssertionOptions::new("example.com")).expect("login");
+    assert_eq!(second.sign_count, 2);
+    verify_assertion_expected(
+        &second.client_data_json,
+        &second.authenticator_data,
+        &second.signature,
+        &registration.public_key_cose,
+        &AssertionExpectation::new("example.com").last_sign_count(first.sign_count),
+    )
+    .expect("counter advanced");
+    let err = assertion_err(verify_assertion_expected(
+        &first.client_data_json,
+        &first.authenticator_data,
+        &first.signature,
+        &registration.public_key_cose,
+        &AssertionExpectation::new("example.com").last_sign_count(1),
+    ));
+    assert!(err.contains("signCount did not increase"), "{err}");
+}
+
+#[test]
+fn registration_verification_checks_rp_policy() {
+    let (_dir, mut device) = demo_device();
+    let challenge = b"registration-challenge-abc".to_vec();
+    let mut opts = RegistrationOptions::new("example.com", "alice-1");
+    opts.challenge = challenge.clone();
+    let registration = register(&mut device, &opts).expect("register");
+
+    let ok = verify_registration(
+        &registration.client_data_json,
+        &registration.attestation_object,
+        &RegistrationExpectation::new("example.com")
+            .origin("https://example.com")
+            .challenge(&challenge),
+    )
+    .expect("registration satisfies RP policy");
+    assert_eq!(ok.fmt, "none");
+    assert_eq!(ok.credential_id, b64url_encode(&registration.credential_id));
+    assert_eq!(
+        ok.public_key_cose,
+        b64url_encode(&registration.public_key_cose)
+    );
+    assert_eq!(
+        ok.rp_id_hash,
+        hex::encode(librekey_core::crypto::sha256(b"example.com"))
+    );
+    assert!(ok.user_present);
+    assert!(!ok.user_verified);
+    assert_eq!(ok.client_data_type, "webauthn.create");
+    assert_eq!(ok.origin, "https://example.com");
+    assert_eq!(ok.challenge, b64url_encode(&challenge));
+
+    let err = assertion_err(verify_registration(
+        &registration.client_data_json,
+        &registration.attestation_object,
+        &RegistrationExpectation::new("example.com").challenge(b"other"),
+    ));
+    assert!(err.contains("challenge mismatch"), "{err}");
+
+    let err = assertion_err(verify_registration(
+        &registration.client_data_json,
+        &registration.attestation_object,
+        &RegistrationExpectation::new("example.com").require_uv(true),
+    ));
+    assert!(err.contains("UV"), "{err}");
+
+    let err = assertion_err(verify_registration(
+        &registration.client_data_json,
+        &registration.attestation_object,
+        &RegistrationExpectation::new("other.example"),
+    ));
+    assert!(err.contains("rpIdHash mismatch"), "{err}");
+
+    // An assertion clientData cannot satisfy a registration check.
+    let assertion = login(&mut device, &AssertionOptions::new("example.com")).unwrap();
+    let err = assertion_err(verify_registration(
+        &assertion.client_data_json,
+        &registration.attestation_object,
+        &RegistrationExpectation::new("example.com"),
+    ));
+    assert!(err.contains("webauthn.create"), "{err}");
+}
+
+#[test]
+fn login_all_returns_every_discoverable_credential() {
+    let (_dir, mut device) = demo_device();
+    let alice = reg(&mut device, "example.com", "alice-1");
+    let bob = reg(&mut device, "example.com", "bob-2");
+
+    // Single-result login only returns the first assertion but reports the count.
+    let first = login(&mut device, &AssertionOptions::new("example.com")).expect("login");
+    assert_eq!(first.credential_count, Some(2));
+
+    let all = login_all(&mut device, &AssertionOptions::new("example.com")).expect("login_all");
+    assert_eq!(all.len(), 2, "both discoverable credentials returned");
+    let mut ids: Vec<Vec<u8>> = all.iter().map(|a| a.credential_id.clone()).collect();
+    ids.sort();
+    let mut expected = vec![alice.credential_id.clone(), bob.credential_id.clone()];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    let mut handles: Vec<Vec<u8>> = all.iter().filter_map(|a| a.user_handle.clone()).collect();
+    handles.sort();
+    assert_eq!(handles, vec![b"alice-1".to_vec(), b"bob-2".to_vec()]);
+
+    for a in &all {
+        let key = if a.credential_id == alice.credential_id {
+            &alice.public_key_cose
+        } else {
+            &bob.public_key_cose
+        };
+        verify_assertion(
+            "example.com",
+            &a.client_data_json,
+            &a.authenticator_data,
+            &a.signature,
+            key,
+        )
+        .expect("each assertion verifies with its own credential key");
+    }
+
+    // A second login_all advances every matching credential's counter by one.
+    let counters = |list: &[librepass_core::webauthn::Assertion]| -> Vec<(Vec<u8>, u32)> {
+        let mut v: Vec<(Vec<u8>, u32)> = list
+            .iter()
+            .map(|a| (a.credential_id.clone(), a.sign_count))
+            .collect();
+        v.sort();
+        v
+    };
+    let before = counters(&all);
+    let again = login_all(&mut device, &AssertionOptions::new("example.com")).expect("login_all");
+    let after = counters(&again);
+    assert_eq!(before.len(), after.len());
+    for ((id_a, n_a), (id_b, n_b)) in before.iter().zip(after.iter()) {
+        assert_eq!(id_a, id_b);
+        assert_eq!(
+            *n_b,
+            *n_a + 1,
+            "counter for credential {} advanced",
+            hex::encode(&id_a[..4])
+        );
+    }
+
+    // An allowList login matches at most one credential: no getNextAssertion.
+    let mut allow = AssertionOptions::new("example.com");
+    allow.allow_credentials = Some(vec![alice.credential_id.clone()]);
+    let single = login_all(&mut device, &allow).expect("allowList login_all");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].credential_id, alice.credential_id);
+    assert_eq!(single[0].credential_count, None);
+    verify_assertion(
+        "example.com",
+        &single[0].client_data_json,
+        &single[0].authenticator_data,
+        &single[0].signature,
+        &alice.public_key_cose,
+    )
+    .unwrap();
+
+    // No credentials for an unknown RP: error, not an empty list.
+    let err = login_all(&mut device, &AssertionOptions::new("unknown.example")).unwrap_err();
+    assert_eq!(ctap_code(err), Some(0x2E), "CTAP2_ERR_NO_CREDENTIALS");
+}
+
+#[test]
+fn onboard_pin_uv_ceremonies_through_desktop_platform() {
+    use librekey_core::platform::PinPurpose;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.dat");
+    let mut device = Device::open(&path, None, PresenceMode::Auto).unwrap();
+    device.engine_mut().set_uv_mode(true).unwrap();
+
+    // Answer exactly the given PIN purposes once each (request transitions
+    // SetFirst -> ConfirmNew, and later Verify), then stop.
+    fn answer(
+        signal: Arc<librepass_core::platform::PresenceSignal>,
+        purposes: &'static [PinPurpose],
+        pin: &'static [u8],
+    ) {
+        std::thread::spawn(move || {
+            let mut handled: Option<PinPurpose> = None;
+            let mut answered = 0usize;
+            for _ in 0..4000 {
+                match signal.pin_request() {
+                    Some(req) => {
+                        if handled != Some(req.purpose) && purposes.contains(&req.purpose) {
+                            assert!(signal.submit_pin(pin), "PIN fits");
+                            handled = Some(req.purpose);
+                            answered += 1;
+                        }
+                    }
+                    None => {
+                        handled = None;
+                        if answered >= purposes.len() {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                answered,
+                purposes.len(),
+                "all expected PIN prompts answered"
+            );
+        });
+    }
+
+    // First UV ceremony provisions the PIN on the "device".
+    answer(
+        device.platform().signal(),
+        &[PinPurpose::SetFirst, PinPurpose::ConfirmNew],
+        b"1234",
+    );
+    let mut opts = RegistrationOptions::new("example.com", "alice-1");
+    opts.user_verification = true;
+    let registration = register(&mut device, &opts).expect("uv register provisions PIN");
+    let verified = verify_registration(
+        &registration.client_data_json,
+        &registration.attestation_object,
+        &RegistrationExpectation::new("example.com").require_uv(true),
+    )
+    .expect("registration reports UV");
+    assert!(verified.user_verified);
+    assert!(device.engine().state().pin_set);
+
+    // Later UV login verifies the PIN (Verify prompt) and reports UV.
+    answer(device.platform().signal(), &[PinPurpose::Verify], b"1234");
+    let mut login_opts = AssertionOptions::new("example.com");
+    login_opts.user_verification = true;
+    let assertion = login(&mut device, &login_opts).expect("uv login");
+    let verified = verify_assertion_expected(
+        &assertion.client_data_json,
+        &assertion.authenticator_data,
+        &assertion.signature,
+        &registration.public_key_cose,
+        &AssertionExpectation::new("example.com").require_uv(true),
+    )
+    .expect("assertion satisfies UV policy");
+    assert!(verified.user_verified);
+
+    // A wrong PIN consumes a retry and fails the ceremony.
+    answer(device.platform().signal(), &[PinPurpose::Verify], b"9999");
+    let err = login(&mut device, &login_opts).unwrap_err();
+    assert_eq!(ctap_code(err), Some(0x31), "CTAP2_ERR_PIN_INVALID");
+    assert_eq!(device.engine().state().pin_retries, 7);
 }
