@@ -183,7 +183,11 @@ carries exactly the 8-byte nonce (no broadcast CID appended).
 standard CTAPHID in both directions and are fed straight into
 `Device::feed_packet` / `Device::poll`. On Linux the backend is `/dev/uhid`
 (`hid_linux.rs`); its event codec lives in `uhid_wire.rs` and is unit-tested on
-every host.
+every host. Hosts write OUTPUT reports to the hidraw node bare (libfido2) or
+with a leading report-number byte (hidapi, Chrome); Linux ≥ 6.3 forwards the
+write unchanged, so `uhid_wire::output_report` strips a leading `00` from a
+longer payload before the 64-byte report reaches the stack (without this a
+Chrome `INIT` was read as channel `0x00ffffff` and every request timed out).
 
 There are two service loops:
 
@@ -407,3 +411,38 @@ drains tray commands. Pages: Overview, Passkeys (search via
 with confirmation), Activity, Security (PIN scheme/retries, Change PIN for
 onboard PIN mode, transport status) and Settings (vault path, version, quit).
 Trays: open window / quit; closing the window hides to the tray.
+
+## Browser end-to-end test (`e2e/` + `crates/librepass-sim/tests/e2e_uhid`)
+
+`just e2e` runs the passkey feature the way a user does: a real Chrome, a
+real relying party, and the simulator as a USB security key. Nothing between
+the browser and the authenticator is faked — the CTAPHID frames cross
+`/dev/uhid` and hidraw.
+
+- **`e2e/rp`** — the web side's backend: `anycms-user` (WebAuthn enrolment,
+  second-factor sign-in, passkey sign-in, sign-in without a username) on an
+  in-memory SQLite database, also serving the compiled React site under
+  `/app`. A standalone cargo project (empty `[workspace]`), because
+  `anycms-user` pulls the private `r404` registry; it is located by a relative
+  path in its `Cargo.toml`.
+- **`e2e/web`** — the React test site (Vite). Each action reports an
+  `Outcome { op, ok, summary, detail }` on `window.__rp.last`, which is what
+  the test waits for and asserts on.
+- **`crates/librepass-sim/tests/e2e_uhid`** (feature `e2e`) — the test. For
+  each case it starts the RP server on a free port, a `Sim` with `hid = true`
+  on a fresh vault, and Chrome on its own Xvfb display; the simulator is
+  driven through `Sim::tap` exactly like `sim_flow.rs` (no window).
+  - Chrome is driven over the DevTools protocol through
+    `--remote-debugging-pipe` (JSON on fds 3/4, no WebSocket, no port);
+    `Runtime.evaluate` with `userGesture` supplies the user activation
+    WebAuthn requires.
+  - The test waits until the hidraw node exists *and* is writable before
+    starting Chrome: udev grants access a moment after the node appears, and
+    Chrome only probes a device when it shows up.
+  - `device::answer_one` reads the OLED state and answers the prompt (PIN
+    digits + `#`, then `#` to confirm or `*` to decline) without ever
+    answering the same prompt twice.
+  - Chrome's own dialogs are reached neither by DevTools nor as X windows of
+    their own; `xdotool` sends Return/Escape to the focused window, but only
+    after a settle period — a Return that arrives before the account picker
+    is up leaves it without a focused default button.

@@ -262,6 +262,7 @@ just daemon-hid          # Linux: CLI daemon over the virtual FIDO HID device
 just simr                # simulator, release build
 just cli demo            # CLI shortcuts: just cli <args>, just demo, just daemon
 just test                # cargo test --workspace (also: just test-sim, just test-core, just test-vault, just test-desktop)
+just e2e                 # browser end-to-end: real Chrome ↔ /dev/uhid ↔ anycms-user (see e2e/README.md)
 just check               # cargo check --workspace --all-targets
 just check-cross         # cross-target type checks (Linux / Windows for core+cli, Windows for sim)
 just fmt                 # rustfmt only the changed .rs files (never `cargo fmt --all`)
@@ -453,6 +454,32 @@ integration tests that drive the full simulator through the keypad: onboard
 PIN provisioning + registration, sign-in with PIN, change PIN from the menu,
 wrong PIN and denial, and a raw CTAPHID `INIT` + `getInfo` round-trip through
 the TCP bridge.
+
+### Browser end-to-end (`just e2e`)
+
+Not part of `cargo test --workspace`: it needs Linux, a writable `/dev/uhid`,
+Chrome/Chromium, Xvfb, xdotool, pnpm and a checkout of
+[anycms-user](https://git.404.net.cn/anycms-rs/anycms-user) next to this
+repository (see [e2e/README.md](e2e/README.md)).
+
+```sh
+just e2e                # build the React test site + the anycms-user RP server, then run
+```
+
+A **real Chrome** talks to a real relying party — the `anycms-user` WebAuthn
+stack behind a small React site (`e2e/`) — while the authenticator is the
+simulator exposed as a virtual FIDO HID device. Nothing between the browser
+and the device is faked: the CTAPHID frames cross the kernel's uhid/hidraw
+path. The test plays both ends, answering PIN and touch prompts on the
+virtual keypad and clicking the React app, and asserts what the relying party
+concluded:
+
+- passkey enrolment → passkey sign-in (PIN + touch on the device),
+- security key as the second factor of a password sign-in,
+- sign-in without a username (discoverable passkey; Chrome's account picker
+  gets an Enter),
+- declining on the device (nothing is bound; a later attempt succeeds),
+- binding the same device twice (`excludeList`, `InvalidStateError`).
 
 Cross-target checks: `librepass-core` and `librepass-cli` type-check for
 `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and

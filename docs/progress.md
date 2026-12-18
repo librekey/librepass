@@ -572,3 +572,85 @@ Windows 无虚拟 HID；macOS 虚拟 HID 需 Apple entitlement；托盘与弹窗
   判为旧版时第二项失败；人为让 `items get` 输出错误的 TOTP 码时 `items_cli` 仍失败。
   `just desktop --vault <临时路径>`（Linux / Wayland）进程正常启动并持续运行、无报错，
   重启后 vault 字节不变；窗口与托盘交互待用户手动验收。
+
+## M2.5 浏览器端到端测试 + 修复 Linux 虚拟设备的互操作问题（2026-12-19）
+
+- **目标**：回答"基于 uhid 的模拟器 passkey 功能能不能做 e2e"，并把它做成可重复运行的
+  测试：Web 端用 anycms-user（WebAuthn 实现）+ React 做一个模拟 RP 站点，浏览器是真实的
+  Chrome，认证器是经 `/dev/uhid` 暴露的模拟器，中间没有任何替身。
+- **新增**：
+  - `e2e/rp`：模拟 RP 后端（anycms-user + 内存 SQLite + 静态托管 React 站点；独立 cargo
+    项目，不进本 workspace——anycms-user 依赖私有 registry `r404`）；
+  - `e2e/web`：React + Vite 测试站点（密码登录、绑定 Passkey / 安全密钥 / 免用户名
+    Passkey、Passkey 登录、免用户名登录），每个动作把结果发布到 `window.__rp.last`；
+  - `crates/librepass-sim/tests/e2e_uhid`（feature `e2e`，`just e2e`）：每个用例启动
+    RP、全新 vault 的 `Sim`（`hid = true`）与自己的 Xvfb 上的 Chrome；Chrome 经
+    `--remote-debugging-pipe`（fd 3/4 上的 JSON，无需 WebSocket / 端口）驱动；模拟器键盘
+    用 `Sim::tap` 驱动；Chrome 自己的对话框用 `xdotool` 按键。5 个用例覆盖绑定 → 免密
+    登录、安全密钥二步验证、免用户名登录、设备上拒绝、重复绑定（excludeList）。
+  - `examples/uhid_probe.rs`：无窗口探针，自动应答提示并打印屏幕状态，配合
+    `chrome://device-log` 手工排查。
+- **第一次真机联调暴露并修复的问题**（此前 roadmap 里"Linux 真机 Chrome 枚举待验证"）：
+  1. `librepass-core/transport/hid/hid_linux.rs`：Chrome（hidapi 写法）发给 hidraw 的
+     OUTPUT 报告带 1 字节 report number 前缀（65 字节），Linux ≥ 6.3 原样透传到
+     `UHID_OUTPUT`；直接截前 64 字节导致 Chrome 的 INIT 被读成 CID `0x00ffffff`，设备只回
+     `INVALID_CHANNEL`，Chrome 报 `FIDO HID device timeout`。新增 `uhid_wire::output_report`
+     剥离前缀（libfido2 的 64 字节裸写法不受影响）。
+  2. `librekey-core/router.rs`：CTAPHID INIT 应答排在新分配的 CID 上。CTAP 2.1 §8.2.9.1.3
+     要求应答走收到 INIT 的信道（广播信道），新 CID 只放 payload；Chrome（`ParseInitReply`）
+     与 libfido2（`rx_preamble`）都会丢弃 CID 不匹配的帧，所以**任何真实客户端都连不上**
+     （包括真插 USB 的 LibreKey 硬件）。自家客户端（`Device::transact`、`TcpDevice`）恰好
+     容忍，因此一直没发现。`librepass-hardware/manage.rs` 的主机端也依赖了旧行为（把应答
+     包的 CID 当成分配结果），一并改为取 payload 里的 CID——原先那段代码只能连自家固件，
+     连不上任何按规范应答的安全密钥。
+  3. `librekey-core/ctap2/get_info.rs`：`options` map 与 `algorithms` 条目的键序不符合
+     CTAP 2.1 §6 的 canonical 排序（Chrome：`Map keys must be strictly monotonically
+     increasing…`，libfido2：`ctap_check_cbor: invalid cbor`）。
+  4. 同文件：`getInfo` 后半段键号用的是 PS 之前的草案编号（`0x0C` minPINLength、`0x0D`
+     firmwareVersion、`0x0E` forcePINChange、`0x13` remainingDiscoverableCredentials）。
+     CTAP 2.1 PS（2021-06-15）是 `0x0C` forcePINChange、`0x0D` minPINLength、`0x0E`
+     firmwareVersion、`0x14` remaining；Chrome 在 `0x0C` 读到非 bool 即判定整个响应无效，
+     退回"仅 U2F"。`librepass-core/info.rs`、`librepass-hardware/manage.rs` 的解析同步改正。
+  5. `librekey-core/ctap2/get_assertion.rs`：credProtect 级别 2 的凭据在"无 allowList"时被
+     无条件排除；规范只要求在"无 allowList **且** uv=false"时排除。Chrome 给所有 passkey
+     注册默认带 `credProtect: 2`，于是 Chrome 创建的 passkey 一律无法免用户名登录
+     （设备回 `NO_CREDENTIALS`）。
+  - 第 2 项的回归测试在 `librekey-core`（`router` 的链路层单测），第 3–5 项在
+    `librekey-host`（`flows.rs` / `ui_pin.rs`，含一个通用的"每个 map 的键严格递增"断言）；
+    `librekey-host` 里按旧键号写的断言同步更正。
+- **顺带修复**：
+  - `librepass-sim` / `librekey-ui` 的键盘扫描器：`#` 短按确认后，若设备在 ≥ ~655 ms 内
+    没有再扫描（提交存储 / 算签名 / 磁盘卡顿期间持锁），恢复扫描时第一次采样看到的是
+    "已松开但还没过 15 ms 去抖"，`stable` 仍是按下且距 `Pressed` 已超 700 ms，于是把短按
+    判成长按、打开设置菜单（e2e 的免用户名登录用例 33 次运行里撞上 2 次，轨迹是
+    `Sign in? → #` 之后 ~880 ms 出现 `settings menu`）。长按判定现在要求原始采样仍是
+    按下。固件写 flash 期间同样会触发，`librekey-ui` 一并修复。
+  - `librepass-cli` 的 `cli_auth` 偶发失败：凭据 ID 的 base64url 以 `-` 开头（值 62，约
+    1/64）时，`--credential-id <值>` 被 clap 当成选项；改为 `--credential-id=<值>`
+    （400 次压测 0 失败）。
+- **测试自身的两个坑**（已写进 `support/` 的注释与 `e2e/README.md`）：Chrome 的账户选择器
+  出现**之前**到达的 Enter 会让它失去默认焦点，之后的 Enter 都无效，所以设备完成后先静默
+  2.5 s 再按键；Xvfb 要用 SIGTERM 结束，强杀会在 `/tmp` 留下 lock / socket 文件。
+- **未改、留给决策**：onboard PIN 模式的 `getInfo` 声明 `clientPin: false`，Chrome 据此在设备
+  回 `OPERATION_DENIED`（用户按 `*` 拒绝）时不让请求失败，而是弹"PIN required — Set up a new
+  PIN"；省略 `clientPin` 即可避免，但该声明被 `librekey-host` 的测试固定，属有意设计。
+  另：`excludeList` 命中时不等用户在场就回 `CREDENTIAL_EXCLUDED`（CTAP 2.1 §6.1.2 要求先触摸）。
+- **验证**（Linux / Fedora 45，内核 7.3.8，Chrome 159，libfido2 1.17）：
+  - `just e2e`：从构建到测试一条命令走通，5 个用例约 21 秒；套件连续 10 轮 5/5
+    （50/50，其中几轮与其它编译任务并行）。
+  - `cargo test --workspace` 全绿（242 通过 / 0 失败 / 1 ignored），`just check` 通过，
+    `cargo clippy --workspace --all-targets --features librepass-sim/e2e` 无新增警告。
+  - 兄弟仓库 `librekey`：`cargo test --workspace --exclude librekey-fw-esp32` 276 通过 /
+    0 失败；相关 crate clippy 干净。
+  - 变异检查：逐个回退修复，对应的回归测试变红——INIT 应答回到新 CID、credProtect
+    级别 2 的排除条件、`getInfo` 的算法键序与 `0x14` 键号、键盘长按判定。
+  - libfido2 1.17（`fido_dev_open`）：修复前 INIT 后一直等到超时，修复后 `FIDO_OK`、
+    `is_fido2 = true`、`has_uv = true`。
+  - **未验证**：`librekey` 的改动只跑了主机侧测试，固件没有烧录到硬件；真插 USB 的
+    LibreKey 硬件没有实测（INIT 应答与 `getInfo` 的修复依据是规范原文和 Chrome / libfido2
+    的源码）；macOS / Windows 未跑。
+  - **CH32V203 固件在本机链接不过**（与本次改动无关）：`just build-ch32` 报
+    `section '.rodata' will not fit in region 'FLASH': overflowed by 12 bytes` /
+    `.data … 48 bytes`；用干净的 `HEAD` 工作树构建，报错一字不差。修改前后溢出量相同，
+    说明这几处修复没有增大固件。大概率是本机工具链（stable 1.100.1）生成的代码比 CI 用的
+    版本大，固件本就贴着 123392 字节的代码区上限。

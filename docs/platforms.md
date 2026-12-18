@@ -59,7 +59,7 @@ a Linux kernel). All structures are `__packed__`, native endian and match
 | Kernel event | Handling in LibrePass |
 |--------------|-----------------------|
 | `UHID_CREATE2` (11) | Written on open: name/phys/uniq + descriptor + IDs |
-| `UHID_OUTPUT` (6) | Only `rtype == UHID_OUTPUT_REPORT` is accepted; the report (clamped to `size`, 64 bytes) is handed to the CTAPHID stack |
+| `UHID_OUTPUT` (6) | Only `rtype == UHID_OUTPUT_REPORT` is accepted. Hosts write the hidraw node either bare (64 bytes, libfido2) or with a leading report-number byte (`00 …`, 65 bytes, hidapi/Chrome); Linux ≥ 6.3 passes the write through unchanged, so `uhid_wire::output_report` drops a leading `00` of a longer payload before the 64-byte report is handed to the CTAPHID stack |
 | `UHID_INPUT2` (12) | Replies to the host (`size` + 64-byte report) |
 | `UHID_GET_REPORT` (9) | Answered with `UHID_GET_REPORT_REPLY` (`err = EIO`, empty data) so `HIDIOCGFEATURE` never blocks in the kernel |
 | `UHID_SET_REPORT` (13) | Answered with `UHID_SET_REPORT_REPLY` (`err = EIO`) |
@@ -99,6 +99,17 @@ If Chrome still cannot open the node, check `ls -l /dev/hidraw*` and
 `SUBSYSTEM=="hidraw", TAG+="uaccess", MODE="0660", GROUP="plugdev"` covers
 all hidraw nodes.
 
+On recent systemd distributions the stock rules already do this: the virtual
+device is recognised by `60-fido-id.rules` (`fido_id` reads the usage page
+`0xF1D0` from the report descriptor), which sets `ID_SECURITY_TOKEN=1`, and
+`70-uaccess.rules` turns that into `uaccess` — observed on Fedora 45 (kernel
+7.3), where `/dev/uhid` is `0666` and the hidraw ACL for the active user
+appears about half a second after the node. `70-librepass.rules` remains the
+explicit guarantee for other setups. Either way the access right arrives a
+moment *after* the node: a host that only probes a device when it shows up
+(Chrome) must not be started against a device created in that same moment,
+which the end-to-end test accounts for by waiting for a successful open.
+
 If `/dev/uhid` cannot be opened, `librepass run --transport hid` (and
 `librepass doctor`) prints the OS error together with this hint.
 
@@ -130,6 +141,39 @@ If `/dev/uhid` cannot be opened, `librepass run --transport hid` (and
    `hid` / `fido`: permission errors mean the hidraw rule did not take effect;
    snap/Flatpak builds of Chrome may need device access granted by their
    sandbox (`flatpak override --device=all <app-id>` or equivalent).
+
+   The log also says why a device Chrome *did* find is not used. That is how
+   the interop defects fixed with the end-to-end test showed up — `FIDO HID
+   device timeout` (INIT reply not accepted), `CBOR parse error from GetInfo
+   response …` (map keys out of canonical order), `The device only supports
+   the U2F protocol.` (a getInfo field Chrome rejects) — and it is the first
+   place to look when a host stops talking to the device.
+
+   To watch the device side at the same time, run the headless probe instead
+   of the GUI — it logs every screen change and answers PIN and touch prompts
+   by itself: `cargo run -p librepass-sim --example uhid_probe -- --seconds 120`.
+
+This path is exercised end to end by `just e2e` ([e2e/README.md](../e2e/README.md)):
+a real Chrome signs up, signs in, and signs in without a username against a
+real relying party (anycms-user) while the simulator answers on its virtual
+keypad. Verified with Chrome 159 and libfido2 1.17 on Fedora 45 (kernel 7.3).
+
+What Chrome does on this path, as observed there:
+
+- with a single USB authenticator, a request with or without
+  `authenticatorAttachment: cross-platform` goes straight to the device — no
+  authenticator picker;
+- a sign-in without a username shows Chrome's account picker ("Use a saved
+  passkey for …"), which needs a click/Enter before the page gets the
+  assertion;
+- declining on the device (`CTAP2_ERR_OPERATION_DENIED`) makes Chrome ask for
+  a PIN ("PIN required — Set up a new PIN for your security key") instead of
+  failing the request: onboard PIN mode advertises `clientPin: false`, which
+  Chrome reads as "supports clientPIN, no PIN set yet" and treats as a
+  built-in-UV device with PIN fallback;
+- binding a device that is already registered makes Chrome show "You already
+  registered this device" and keep the request open until the dialog is
+  closed (then the page gets `InvalidStateError`).
 
 ### Notes
 

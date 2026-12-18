@@ -118,9 +118,31 @@
   directly; the TCP bridge is intended for host integrations, proxies, VMs and
   tests. Chrome can use LibrePass directly only through the virtual FIDO HID
   device on Linux (`--transport hid` / `librepass-sim --hid`).
-- **Linux UHID runtime verification**: the `/dev/uhid` backend and its wire
-  codec are covered by cross-compilation and pure unit tests; end-to-end
-  enumeration in Chrome still has to be exercised on a real Linux desktop.
+- **Linux UHID runtime verification**: done — `just e2e` drives a real
+  Chrome through the virtual FIDO HID device against a real relying party
+  (Chrome 159 and libfido2 1.17 on Fedora 45, kernel 7.3); see
+  [platforms.md](platforms.md) and [e2e/README.md](../e2e/README.md). The
+  first run of that test is what exposed five interop defects (report-number
+  prefix on `UHID_OUTPUT`, INIT reply on the new CID instead of the broadcast
+  channel, non-canonical map keys and pre-PS key numbers in `getInfo`, and
+  credProtect level 2 dropped from verified allowList-less requests). What
+  is still open:
+  - **Declining on the device does not fail the request in Chrome.** Onboard
+    PIN mode advertises `clientPin: false`, which Chrome reads as "supports
+    clientPIN, PIN not set"; when the device answers
+    `CTAP2_ERR_OPERATION_DENIED`, Chrome therefore asks for a new PIN
+    ("PIN required") instead of rejecting the promise, and the RP only learns
+    of the refusal once the user cancels that dialog. Omitting `clientPin` in
+    that mode (the option then means "no clientPIN support") would make the
+    request fail outright, but the current advertisement is pinned by tests
+    in `librekey-host`, so it is a deliberate decision to make rather than a
+    drive-by fix.
+  - `excludeList` matches answer `CTAP2_ERR_CREDENTIAL_EXCLUDED` before user
+    presence; CTAP 2.1 §6.1.2 asks for a touch first (so that a silent host
+    cannot learn which RPs a key is registered with).
+  - Chrome's own dialogs (account picker, PIN prompt, "already registered")
+    are browser UI outside the DevTools protocol; the test presses
+    Return/Escape through `xdotool`, which needs an X display (Xvfb).
 - **Items vault build requirement**: `librepass-vault` bundles SQLite (C);
   cross-*compiling* the CLI (with default feature `items`) or the desktop app
   needs a target-platform C compiler. Cross-check recipes use
@@ -152,8 +174,9 @@
 4. **macOS distribution** — obtain `com.apple.developer.hid.virtual.device`,
    ship a signed/notarized build and document entitlements provisioning.
 5. **Host integration helpers** — a small local proxy/shim (e.g. `ctap2`
-   over TCP for QEMU/VM passthrough, or a Chrome DevTools virtual-authenticator
-   bridge) so web apps can exercise the simulator from a browser.
+   over TCP for QEMU/VM passthrough) so web apps can exercise the simulator
+   from a browser. (The browser direction on Linux is covered: Chrome talks to
+   the simulator through the virtual FIDO HID device, verified by `just e2e`.)
 6. **Vault UX** — passphrase change / re-key, key rotation of PBKDF2
    iterations on open, multiple profiles, `vault export`/`import`; unify the
    desktop unlock flow for `vault.dat` + `items.zkv` in M3 (one passphrase
