@@ -459,25 +459,27 @@ the TCP bridge.
 
 Not part of `cargo test --workspace`: it needs Linux, a writable `/dev/uhid`,
 Chrome/Chromium, Xvfb, xdotool, pnpm and a checkout of
-[anycms-user](https://git.404.net.cn/anycms-rs/anycms-user) next to this
-repository (see [e2e/README.md](e2e/README.md)).
+[anycms-user](https://git.404.net.cn/anycms-rs/anycms-user) next to the
+LibreKey workspace (see [e2e/README.md](e2e/README.md)).
 
 ```sh
-just e2e                # build the React test site + the anycms-user RP server, then run
+just e2e                # build the React test site + anycms-user's `webauthn_e2e` example, then run
+just e2e-serve          # by hand instead: run the relying party for your own browser…
+just e2e-uhid           # …and the simulator, injecting the virtual device (fresh vault each time)
 ```
 
-A **real Chrome** talks to a real relying party — the `anycms-user` WebAuthn
-stack behind a small React site (`e2e/`) — while the authenticator is the
-simulator exposed as a virtual FIDO HID device. Nothing between the browser
-and the device is faked: the CTAPHID frames cross the kernel's uhid/hidraw
-path. The test plays both ends, answering PIN and touch prompts on the
-virtual keypad and clicking the React app, and asserts what the relying party
-concluded:
+A **real Chrome** talks to a real relying party — `anycms-user`'s own
+`webauthn_e2e` example, serving a small React test site (`e2e/web`) — while
+the authenticator is the simulator exposed as a virtual FIDO HID device.
+Nothing between the browser and the device is faked: the CTAPHID frames cross
+the kernel's uhid/hidraw path. The test plays both ends, answering PIN and
+touch prompts on the virtual keypad and clicking the React app, and asserts
+what the relying party concluded:
 
 - passkey enrolment → passkey sign-in (PIN + touch on the device),
 - security key as the second factor of a password sign-in,
-- sign-in without a username (discoverable passkey; Chrome's account picker
-  gets an Enter),
+- sign-in without a username (discoverable passkey; "Continue" is clicked in
+  Chrome's account picker),
 - declining on the device (nothing is bound; a later attempt succeeds),
 - binding the same device twice (`excludeList`, `InvalidStateError`).
 

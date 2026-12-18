@@ -628,9 +628,10 @@ Windows 无虚拟 HID；macOS 虚拟 HID 需 Apple entitlement；托盘与弹窗
   - `librepass-cli` 的 `cli_auth` 偶发失败：凭据 ID 的 base64url 以 `-` 开头（值 62，约
     1/64）时，`--credential-id <值>` 被 clap 当成选项；改为 `--credential-id=<值>`
     （400 次压测 0 失败）。
-- **测试自身的两个坑**（已写进 `support/` 的注释与 `e2e/README.md`）：Chrome 的账户选择器
-  出现**之前**到达的 Enter 会让它失去默认焦点，之后的 Enter 都无效，所以设备完成后先静默
-  2.5 s 再按键；Xvfb 要用 SIGTERM 结束，强杀会在 `/tmp` 留下 lock / socket 文件。
+- **测试自身的两个坑**（已写进 `support/` 的注释与 `e2e/README.md`）：设备回复之前 Chrome 显示的
+  不是账户选择器，这时的 Enter 会选中别的机制，所以设备完成后先静默一段时间再操作对话框
+  （当时记成"提前到达的 Enter 让选择器失去默认焦点"，解释有误，根因见 M2.5.2）；Xvfb 要用
+  SIGTERM 结束，强杀会在 `/tmp` 留下 lock / socket 文件。
 - **未改、留给决策**：onboard PIN 模式的 `getInfo` 声明 `clientPin: false`，Chrome 据此在设备
   回 `OPERATION_DENIED`（用户按 `*` 拒绝）时不让请求失败，而是弹"PIN required — Set up a new
   PIN"；省略 `clientPin` 即可避免，但该声明被 `librekey-host` 的测试固定，属有意设计。
@@ -654,3 +655,68 @@ Windows 无虚拟 HID；macOS 虚拟 HID 需 Apple entitlement；托盘与弹窗
     `.data … 48 bytes`；用干净的 `HEAD` 工作树构建，报错一字不差。修改前后溢出量相同，
     说明这几处修复没有增大固件。大概率是本机工具链（stable 1.100.1）生成的代码比 CI 用的
     版本大，固件本就贴着 123392 字节的代码区上限。
+
+## M2.5.1 Web 端的 RP 改为 anycms-user 的 example（2026-12-19）
+
+- **调整**：M2.5 把模拟 RP 后端写成了本仓库的独立 cargo 项目 `e2e/rp`（照着 anycms-user 的
+  `examples/webauthn.rs` 搭）。被验证的 Web 端应当就是 anycms-user 自己的示例，所以把后端
+  搬进 anycms-user 仓库，成为它的 example `webauthn_e2e`
+  （`crates/anycms-user/examples/webauthn_e2e.rs`，`required-features` 与 `webauthn` 示例相同）；
+  `e2e/rp` 删除。本仓库只保留测试站点（`e2e/web`）和测试本体。
+- **example**：库用法与 `webauthn` 示例一致（内存 SQLite、预置 `admin / admin123`、MFA 门控带
+  WebAuthn、四组接口），区别是不内嵌页面而是托管外部构建的前端（`--web DIR` / `WEB_DIST`）、
+  端口可配（`--port N` / `RP_PORT`，默认 9087）、可追加账号（`--user NAME:PASSWORD`），监听后
+  在 stdout 打印 `RP_READY http://localhost:<port>`，日志为纯文本。默认托管
+  `../../librekey/librepass/e2e/web/dist`（从 anycms-user 仓库根目录运行时）。
+- **anycms-user 侧入口**：`just run-webauthn-e2e`（单独运行 example）、`just webauthn-e2e`
+  （= 本仓库的 `just e2e`，参数透传）；`docs/webauthn-guide.md` 补了说明。
+- **本仓库**：测试改为运行 anycms-user 构建出的 example 二进制（检出位置取
+  `LIBREPASS_E2E_ANYCMS_USER`，默认 `../../anycms-rs/anycms-user`）；`just e2e-rp` 构建这个
+  example（`cargo build --example webauthn_e2e --features "mfa-webauthn,anycms-auth-backend"`）。
+
+## M2.5.2 端到端测试的稳定性加固、设备泄漏修复、手工测试入口（2026-12-19）
+
+- **背景**：M2.5.1 之后连跑 5 轮 `just e2e`，2 轮失败，都发生在机器高负载时（同时跑着两个仓库的
+  全量编译）。逐项排查下来，修了一个产品缺陷和测试里的三处问题。
+- **产品缺陷：`Runtime` 被 drop 之后虚拟 HID 设备不撤回**（`librepass-runtime/src/lib.rs`）：
+  `Sim` / `Runtime` 没有任何停机机制，传输线程的停机标志没人置位，HID 线程和它创建的
+  `/dev/uhid` 设备一直活到进程退出。同一进程里反复创建 runtime 时（这些测试，以及将来任何
+  "重开 / 切换保险库"的功能）设备和线程会累积：e2e 跑到最后一个用例时，Chrome 面前摆着 5 个
+  同款设备。一个进程一个 runtime 的 GUI 应用不受影响。修复：`Transport`（停机标志 + 线程
+  句柄）在 drop 时置位并 join，HID 线程退出时销毁虚拟设备，"runtime 没了"和"设备没了"从此
+  是同一时刻。修复后手工验证：3 个模拟器对应 3 个设备和 3 个端口，drop 后 18 ms 内全部撤回。
+  回归测试 `dropping_the_runtime_stops_its_transports` 覆盖单次 drop；去掉修复后该测试
+  变红（变异检查）。
+- **测试驱动器**（`tests/e2e_uhid/support/`）：
+  1. 按键由"按一下就当生效"改为"按到生效为止"：每个键按下后看屏幕有没有变（数字看位数，
+     确认 / 触摸看提示），没变就重按，最多 8 次。按键只保持 45 ms、设备线程每 4 ms 采样一次，
+     满负载时可能一次都没采到——高负载下设置 PIN 的第二步，5 次按键设备一位都没登记。
+  2. 重按引出的竞态：按 `#` 提交 PIN 后，设备先发布"同一提示、位数清零"的中间态再去存 PIN，
+     驱动器把它当成提交没被接受，又按了几次 `#`，落在了下一张提示上。修正：提交被接受后
+     只等不重按（`submitted_signature`）。
+  3. RP 二进制的兜底：`just e2e-rp` 构建后把 example 复制到 `target/e2e/`。cargo 重新链接
+     example 时会先删掉旧二进制（IDE 后台跑 clippy 就会触发），测试在这个空档里用副本。
+- **Chrome 的对话框**（推翻了 M2.5 里"提前到达的 Enter 让账户选择器失去焦点"的解释）：
+  - 驱动器等待的起点有 bug："设备做完后等一会再操作对话框"是从循环**第一次**看到设备空闲
+    起算的，而请求还没发到时设备本来就是空闲的。
+  - 设备回复之前，Chrome 显示的是另一张 sheet：机制选择器（焦点在「Use a phone or tablet」）
+    或 "Turn on Bluetooth?"（默认按钮「Turn on」）；账户选择器在设备回复之后才换上来。
+    这段时间里的 Enter 会选中当时带焦点的控件。
+  - 选账户改为点击 Continue（`xdotool`，位置由窗口几何算出）。Chromium 的
+    `DefaultInputProtectionPolicy` 会丢弃 sheet 切换之后、以及上一次输入之后一个双击间隔内的
+    点击，被丢弃的点击也算输入——间隔比它短的连点永远到不了按钮（实测每 ~425 ms 点一次，
+    近 40 秒内没有一次生效）。
+  - 现在的规则：设备每应答完一个提示就重新等 `DIALOG_SETTLE`（1 s）再操作；没生效则间隔
+    加倍（2、4、8 s…）。
+  - 附带发现：设备回复很慢时（实测约 9 s；6 s 不会），Chrome 先切到 "Use your security key"，
+    等约 11 s 后向设备发第二个 getAssertion（再输一遍 PIN 并触摸），然后才显示账户选择器。
+    这是 Chrome 的行为，不是设备缺陷，测试不需要特别处理。
+- **手工测试入口**：`just e2e-serve`（构建站点与 RP 并前台运行）、`just e2e-uhid`（模拟器带
+  `--hid` 启动，每次一个全新的保险库），在自己的浏览器里试；anycms-user 的
+  `docs/webauthn-guide.md` 里也指了路。
+- **验证**（Linux / Fedora 45，Chrome 159.0.8154.107）：
+  - `just e2e` 全套 5 个用例，共 11 轮全部 5/5：正常速度 5 轮；每键第一次必丢 2 轮；每键前
+    停 500 ms 2 轮；每键前停 1000 ms 2 轮（后三种用临时注入的驱动器，不入库）。修复前正常
+    速度下"免用户名登录"必挂。
+  - `cargo test --workspace` 243 通过 / 0 失败 / 1 ignored；clippy（全部目标，含 e2e feature）
+    在改动的文件上无发现。

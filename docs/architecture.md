@@ -419,15 +419,21 @@ real relying party, and the simulator as a USB security key. Nothing between
 the browser and the authenticator is faked — the CTAPHID frames cross
 `/dev/uhid` and hidraw.
 
-- **`e2e/rp`** — the web side's backend: `anycms-user` (WebAuthn enrolment,
+- **The `webauthn_e2e` example of `anycms-user`** — the web side's backend,
+  and it lives in that repository
+  (`crates/anycms-user/examples/webauthn_e2e.rs`), not here: the code under
+  test on the web side is anycms-user's own example (WebAuthn enrolment,
   second-factor sign-in, passkey sign-in, sign-in without a username) on an
   in-memory SQLite database, also serving the compiled React site under
-  `/app`. A standalone cargo project (empty `[workspace]`), because
-  `anycms-user` pulls the private `r404` registry; it is located by a relative
-  path in its `Cargo.toml`.
+  `/app`. `just e2e-rp` builds it with cargo and keeps a copy under
+  `target/e2e/`; the test runs the binary from the anycms-user checkout
+  (`LIBREPASS_E2E_ANYCMS_USER`, else the one next to the LibreKey
+  workspace) and falls back to that copy while cargo is relinking the
+  example.
 - **`e2e/web`** — the React test site (Vite). Each action reports an
   `Outcome { op, ok, summary, detail }` on `window.__rp.last`, which is what
-  the test waits for and asserts on.
+  the test waits for and asserts on. The example serves its build, passed
+  with `--web`.
 - **`crates/librepass-sim/tests/e2e_uhid`** (feature `e2e`) — the test. For
   each case it starts the RP server on a free port, a `Sim` with `hid = true`
   on a fresh vault, and Chrome on its own Xvfb display; the simulator is
@@ -441,8 +447,17 @@ the browser and the authenticator is faked — the CTAPHID frames cross
     Chrome only probes a device when it shows up.
   - `device::answer_one` reads the OLED state and answers the prompt (PIN
     digits + `#`, then `#` to confirm or `*` to decline) without ever
-    answering the same prompt twice.
+    answering the same prompt twice. No press is assumed to arrive: the
+    device thread may get no sample inside a 45 ms press on a loaded
+    machine, so every key is pressed until the screen shows that the device
+    took it.
   - Chrome's own dialogs are reached neither by DevTools nor as X windows of
-    their own; `xdotool` sends Return/Escape to the focused window, but only
-    after a settle period — a Return that arrives before the account picker
-    is up leaves it without a focused default button.
+    their own. They are answered with `xdotool` — Escape to dismiss, a click
+    on "Continue" in the account picker — and only once the device has
+    answered and `DIALOG_SETTLE` has passed: until then the dialog shows a
+    different sheet, with the keyboard focus on one of its own controls
+    ("Use a phone or tablet", "Turn on"), so Return would pick that instead.
+    Chrome also drops a click that comes within a double-click interval of a
+    sheet change or of its previous click there — and counts the dropped
+    click as input — which is why the first attempt waits and the gaps
+    between attempts grow.
