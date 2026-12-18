@@ -125,10 +125,7 @@ fn classify_event(event: HostEvent<'_>) -> EventAction {
                 // report types instead of feeding garbage to the stack.
                 return EventAction::None;
             }
-            let mut report = [0u8; 64];
-            let n = data.len().min(64);
-            report[..n].copy_from_slice(&data[..n]);
-            EventAction::Report(report)
+            EventAction::Report(uhid_wire::output_report(data))
         }
         HostEvent::GetReport { id, .. } => {
             // The FIDO descriptor defines no feature reports; reply with an

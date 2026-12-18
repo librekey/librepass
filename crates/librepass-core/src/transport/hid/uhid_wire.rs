@@ -32,6 +32,8 @@ pub const UHID_INPUT_REPORT: u8 = 2;
 
 pub const UHID_DATA_MAX: usize = 4096;
 pub const BUS_USB: u16 = 0x03;
+/// Length of one CTAPHID report (the FIDO HID report size).
+pub const HID_PACKET_SIZE: usize = 64;
 
 /// Biggest event this codec handles (`uhid_event` with a full 4096-byte
 /// `data` array plus 8 bytes of header fields).
@@ -281,6 +283,30 @@ pub fn decode_host_event(buf: &[u8]) -> Option<HostEvent<'_>> {
     }
 }
 
+/// Extract the CTAPHID report carried by a `UHID_OUTPUT` payload.
+///
+/// Hosts write an OUTPUT report to the hidraw node in one of two shapes:
+/// bare (`ff ff ff ff 86 …`, 64 bytes — libfido2), or preceded by the report
+/// number byte (`00 ff ff ff ff 86 …`, 65 bytes — hidapi, Chrome). The FIDO
+/// descriptor declares no report IDs, so a longer payload starting with report
+/// number `0` is the bare report shifted by one byte and the prefix is
+/// dropped. Linux >= 6.3 forwards hidraw writes to `UHID_OUTPUT` unchanged
+/// (checked against the v6.3–v6.13 sources and on a 7.3 kernel), so the
+/// prefix has to be removed here; without this a Chrome `INIT` is read as
+/// channel `0x00ffffff` and every request times out.
+///
+/// Anything else is used as-is (zero-extended or truncated to 64 bytes).
+pub fn output_report(data: &[u8]) -> [u8; HID_PACKET_SIZE] {
+    let data = match data {
+        [0, rest @ ..] if rest.len() >= HID_PACKET_SIZE => rest,
+        data => data,
+    };
+    let mut report = [0u8; HID_PACKET_SIZE];
+    let n = data.len().min(HID_PACKET_SIZE);
+    report[..n].copy_from_slice(&data[..n]);
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +434,63 @@ mod tests {
             Some(HostEvent::Output { data, .. }) => assert_eq!(data, &[9; 5]),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// The bare shape written by libfido2.
+    #[test]
+    fn output_report_accepts_a_bare_ctaphid_packet() {
+        let mut packet = [0u8; 64];
+        packet[..4].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        packet[4] = 0x86;
+        packet[7] = 0xAB;
+        packet[63] = 0xCD;
+        assert_eq!(output_report(&packet), packet);
+    }
+
+    /// The shape written by hidapi / Chrome on kernels >= 6.12, which forward
+    /// the report number instead of stripping it in the uhid driver.
+    #[test]
+    fn output_report_strips_leading_report_number() {
+        let mut packet = [0u8; 64];
+        packet[..4].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        packet[4] = 0x86;
+        packet[5..7].copy_from_slice(&8u16.to_be_bytes());
+        packet[7..15].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        packet[63] = 0xEE;
+        let mut written = vec![0u8; 65];
+        written[0] = 0x00; // report number
+        written[1..].copy_from_slice(&packet);
+        assert_eq!(output_report(&written), packet);
+    }
+
+    /// A 64-byte write whose first byte happens to be zero is a bare packet
+    /// with a zero channel id, not a report-number prefix.
+    #[test]
+    fn output_report_keeps_64_byte_write_with_zero_first_byte() {
+        let written = [0u8; 64];
+        assert_eq!(output_report(&written), [0u8; 64]);
+    }
+
+    /// A non-zero report number is not one this descriptor defines; the
+    /// payload is left alone and only clamped to the report size.
+    #[test]
+    fn output_report_leaves_unknown_report_number_in_place() {
+        let mut written = vec![0x01; 65];
+        written[1..].fill(0xAB);
+        let mut expected = [0u8; 64];
+        expected[0] = 0x01;
+        expected[1..].fill(0xAB);
+        assert_eq!(output_report(&written), expected);
+    }
+
+    #[test]
+    fn output_report_zero_extends_and_truncates() {
+        assert_eq!(output_report(&[]), [0u8; 64]);
+        let mut expected = [0u8; 64];
+        expected[..3].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+        assert_eq!(output_report(&[0xAA, 0xBB, 0xCC]), expected);
+        let long = vec![0x5Au8; 100];
+        assert_eq!(output_report(&long), [0x5Au8; 64]);
     }
 
     #[test]
