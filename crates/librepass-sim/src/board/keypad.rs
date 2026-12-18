@@ -209,7 +209,12 @@ impl KeypadScanner {
             return None;
         }
 
+        // A long press needs the key to be down for the whole time. `stable`
+        // lags the raw mask by the debounce time, so after a pause in scanning
+        // it can still name a key that the user released long ago; the raw
+        // sample tells the two apart.
         if let Some(k) = self.current
+            && raw == self.stable
             && !self.long_fired
             && now_ms.saturating_sub(self.press_start_ms) >= LONG_PRESS_MS
         {
@@ -290,6 +295,38 @@ mod tests {
         assert_eq!(s.scan(mask, 720), Some(KeyEvent::LongPressed(Key::KHash)));
         assert_eq!(s.scan(mask, 900), None);
         assert_eq!(s.scan(mask, 2000), None);
+    }
+
+    /// The board does not scan while the authenticator signs or commits to
+    /// storage. When the next scan after a short press comes after the
+    /// long-press threshold and finds the key released (but the release not
+    /// debounced yet), it used to report a long press — which opened the
+    /// settings menu right after the user had confirmed a sign-in with a
+    /// 45 ms tap. A release is never a long press.
+    #[test]
+    fn release_seen_after_a_long_pause_is_not_a_long_press() {
+        let mut s = KeypadScanner::new();
+        let mask: u16 = Key::KHash.bit();
+        assert_eq!(s.scan(mask, 0), None);
+        assert_eq!(s.scan(mask, 20), Some(KeyEvent::Pressed(Key::KHash)));
+        // Released at 65 ms; the board is busy until 800 ms.
+        assert_eq!(s.scan(0, 800), None);
+        assert_eq!(s.scan(0, 830), None);
+        // The release has been debounced, so the next press starts over.
+        assert_eq!(s.scan(mask, 900), None);
+        assert_eq!(s.scan(mask, 920), Some(KeyEvent::Pressed(Key::KHash)));
+        assert_eq!(s.scan(mask, 1100), None);
+    }
+
+    /// The same pause while the key is still down is a genuine long press.
+    #[test]
+    fn key_still_down_after_a_long_pause_is_a_long_press() {
+        let mut s = KeypadScanner::new();
+        let mask: u16 = Key::KHash.bit();
+        assert_eq!(s.scan(mask, 0), None);
+        assert_eq!(s.scan(mask, 20), Some(KeyEvent::Pressed(Key::KHash)));
+        assert_eq!(s.scan(mask, 800), Some(KeyEvent::LongPressed(Key::KHash)));
+        assert_eq!(s.scan(mask, 900), None);
     }
 
     #[test]
