@@ -1,3 +1,6 @@
 /target
+/e2e/rp/target
+/e2e/web/node_modules
+/e2e/web/dist
 .DS_Store
 *.swp

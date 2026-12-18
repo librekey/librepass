@@ -33,3 +33,18 @@ tray-icon = { version = "0.28", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true
+# Browser end-to-end test (tests/e2e_uhid): Chrome's DevTools pipe on fds 3/4.
+libc.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+
+[features]
+# Browser end-to-end tests of the virtual FIDO HID device (tests/e2e_uhid): a
+# real Chrome against the anycms-user relying party in e2e/. Needs a writable
+# /dev/uhid, Chrome/Chromium, Xvfb and xdotool — run with `just e2e`.
+e2e = []
+
+[[test]]
+name = "e2e_uhid"
+path = "tests/e2e_uhid/main.rs"
+required-features = ["e2e"]

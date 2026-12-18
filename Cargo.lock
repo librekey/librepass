@@ -4806,13 +4806,16 @@ dependencies = [
 name = "librepass-sim"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "getrandom 0.3.4",
  "gpui-kit",
  "hex",
+ "libc",
  "librekey-core",
  "librepass-core",
  "librepass-runtime",
+ "serde_json",
  "tempfile",
  "tray-icon",
 ]

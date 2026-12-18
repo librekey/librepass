@@ -174,6 +174,24 @@ test-vault *args:
 test-bridge *args:
     cargo test -p librepass-bridge "$@"
 
+# ── 浏览器端到端：真实 Chrome ↔ /dev/uhid 虚拟设备 ↔ anycms-user ────────
+# 需要：Linux、可写的 /dev/uhid（just udev-install）、Google Chrome/Chromium、Xvfb、xdotool、pnpm，
+# 以及与本仓库并列的 anycms-user 检出（e2e/rp/Cargo.toml 里的相对路径）。详见 e2e/README.md。
+
+# 构建 React 测试站点（e2e/web → e2e/web/dist）
+e2e-web:
+    cd e2e/web && pnpm install --frozen-lockfile && pnpm build
+
+# 构建 Web 端的模拟 RP 后端（anycms-user + 静态站点；独立 cargo 项目 e2e/rp，不进本 workspace）
+e2e-rp:
+    cargo build --manifest-path e2e/rp/Cargo.toml
+
+# 跑浏览器端到端测试：先构建测试站点与 RP，再用真实 Chrome 驱动 uhid 模拟器（用例串行执行）
+e2e *args:
+    just e2e-web
+    just e2e-rp
+    cargo test -p librepass-sim --features e2e --test e2e_uhid -- --test-threads=1 --nocapture {{args}}
+
 # ── 清理 ────────────────────────────────────────────────
 
 # 清理构建产物

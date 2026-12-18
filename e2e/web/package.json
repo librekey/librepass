@@ -1,0 +1,24 @@
+{
+  "name": "librepass-e2e-web",
+  "private": true,
+  "version": "0.0.0",
+  "description": "React test site for the LibrePass browser end-to-end tests (relies on the e2e RP server)",
+  "type": "module",
+  "packageManager": "pnpm@11.9.0",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "~5.9.0",
+    "vite": "^8.4.4"
+  }
+}
