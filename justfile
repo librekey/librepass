@@ -176,21 +176,47 @@ test-bridge *args:
 
 # ── 浏览器端到端：真实 Chrome ↔ /dev/uhid 虚拟设备 ↔ anycms-user ────────
 # 需要：Linux、可写的 /dev/uhid（just udev-install）、Google Chrome/Chromium、Xvfb、xdotool、pnpm，
-# 以及与本仓库并列的 anycms-user 检出（e2e/rp/Cargo.toml 里的相对路径）。详见 e2e/README.md。
+# 以及与本仓库并列的 anycms-user 检出——Web 端的 RP 就是它的 example `webauthn_e2e`。
+# 详见 e2e/README.md。
+anycms_user := env("LIBREPASS_E2E_ANYCMS_USER", "../../anycms-rs/anycms-user")
 
 # 构建 React 测试站点（e2e/web → e2e/web/dist）
 e2e-web:
     cd e2e/web && pnpm install --frozen-lockfile && pnpm build
 
-# 构建 Web 端的模拟 RP 后端（anycms-user + 静态站点；独立 cargo 项目 e2e/rp，不进本 workspace）
+# 构建完复制一份到 target/e2e/：cargo 重新链接时会先删掉旧二进制（比如同时开着 IDE 在跑 clippy），
+# 测试在那个空档里用这份副本。
+# 构建 Web 端的 RP（anycms-user 的 `webauthn_e2e` example，托管上面构建的测试站点）
 e2e-rp:
-    cargo build --manifest-path e2e/rp/Cargo.toml
+    cargo build --manifest-path {{anycms_user}}/Cargo.toml -p anycms-user --example webauthn_e2e --features "mfa-webauthn,anycms-auth-backend"
+    mkdir -p target/e2e && cp {{anycms_user}}/target/debug/examples/webauthn_e2e target/e2e/webauthn_e2e
 
 # 跑浏览器端到端测试：先构建测试站点与 RP，再用真实 Chrome 驱动 uhid 模拟器（用例串行执行）
 e2e *args:
     just e2e-web
     just e2e-rp
     cargo test -p librepass-sim --features e2e --test e2e_uhid -- --test-threads=1 --nocapture {{args}}
+
+# ── 手工测试：两个终端 + 自己的浏览器 ───────────────────────────
+# 终端 1：just e2e-serve（服务）    终端 2：just e2e-uhid（模拟器，注入虚拟设备）
+# 浏览器打开 http://localhost:9087/app/，账号 admin / admin123；设备上的提示在模拟器窗口里用鼠标点键盘回答。
+
+# 先构建测试站点与 anycms-user 的 `webauthn_e2e` example，然后跑在前台直到 Ctrl+C。
+# 手工测试：启动 Web 端的 RP（默认 http://localhost:9087/app/，账号 admin / admin123）；参数透传：just e2e-serve --port 9088
+e2e-serve *args:
+    just e2e-web
+    cargo run --manifest-path {{anycms_user}}/Cargo.toml -p anycms-user --example webauthn_e2e --features "mfa-webauthn,anycms-auth-backend" -- --web {{root}}/e2e/web/dist {{args}}
+
+# /dev/uhid 需要可写（just udev-install）。每次都用一个全新的保险库：RP 每次启动都是空的，设备也该是出厂状态
+# （首次绑定时要设 PIN），所以两边一起重启。关闭窗口只是收进托盘、设备仍然在；退出用托盘菜单的 Quit 或 Ctrl+C。
+# 手工测试：启动模拟器并注入虚拟 FIDO HID 设备；参数透传：just e2e-uhid --tcp 127.0.0.1:3210
+e2e-uhid *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p {{root}}/target/e2e
+    vault=$(mktemp -d {{root}}/target/e2e/manual-vault.XXXXXX)/vault.dat
+    echo "全新的保险库：$vault"
+    cargo run -p librepass-sim -- --hid --vault "$vault" "$@"
 
 # ── 清理 ────────────────────────────────────────────────
 

@@ -69,23 +69,49 @@ fn http_status_line(port: u16, path: &str, timeout: Duration) -> Option<String> 
         .map(str::to_string)
 }
 
-/// The compiled relying-party server: `LIBREPASS_E2E_RP`, else the debug or
-/// release build under `e2e/rp/target`.
+/// The anycms-user checkout that provides the relying party: its
+/// `anycms-user` crate has the `webauthn_e2e` example this test runs as the
+/// web side. `LIBREPASS_E2E_ANYCMS_USER`, else the checkout next to the
+/// LibreKey workspace.
+fn anycms_user_root() -> PathBuf {
+    override_or(
+        "LIBREPASS_E2E_ANYCMS_USER",
+        &["..", "..", "anycms-rs", "anycms-user"],
+    )
+}
+
+/// The anycms-user example that plays the relying party.
+const RP_EXAMPLE: &str = "webauthn_e2e";
+
+/// The built relying party: `LIBREPASS_E2E_RP`; else the debug or release
+/// build of the `webauthn_e2e` example in the anycms-user checkout; else the
+/// copy that `just e2e-rp` keeps under this repository's `target/e2e`.
+///
+/// The copy covers a gap in the first two: cargo removes a binary before it
+/// links its replacement, so while something else rebuilds the example (an
+/// IDE running clippy on anycms-user, say) the file is briefly missing.
 fn rp_binary() -> Result<PathBuf, String> {
+    let built = ["debug", "release"].iter().map(|profile| {
+        anycms_user_root()
+            .join("target")
+            .join(profile)
+            .join("examples")
+            .join(RP_EXAMPLE)
+    });
+    let copy = from_repo(&["target", "e2e", RP_EXAMPLE]);
     let candidates = match std::env::var_os("LIBREPASS_E2E_RP") {
         Some(custom) => vec![PathBuf::from(custom)],
-        None => ["debug", "release"]
-            .iter()
-            .map(|profile| from_repo(&["e2e", "rp", "target", profile, "librepass-e2e-rp"]))
-            .collect(),
+        None => built.chain([copy.clone()]).collect(),
     };
     candidates
         .into_iter()
         .find(|path| path.is_file())
         .ok_or_else(|| {
             format!(
-                "the e2e RP server is not built ({}); run `just e2e`",
-                from_repo(&["e2e"]).display()
+                "the anycms-user example `{RP_EXAMPLE}` is not built (looked under {} and {}); \
+                 run `just e2e`",
+                anycms_user_root().display(),
+                copy.display()
             )
         })
 }
@@ -121,8 +147,8 @@ fn prerequisites() -> Result<(), String> {
     }
     if chrome::which("xdotool").is_none() {
         missing.push(
-            "xdotool is not installed (it presses Return in Chrome's own dialogs, e.g. the \
-             account picker of a sign-in without a username)"
+            "xdotool is not installed (it presses Escape and clicks \"Continue\" in Chrome's \
+             own dialogs)"
                 .into(),
         );
     }
@@ -264,14 +290,13 @@ fn wait_until_usable(before: &BTreeSet<PathBuf>, timeout: Duration) -> Result<Pa
     }
 }
 
-/// How long to leave Chrome alone after the device is done before pressing a
-/// key in its dialog. The dialog shows up within a few hundred milliseconds,
-/// but it only gives its default button the keyboard focus once it is fully
-/// up: a Return that arrives earlier leaves the passkey account picker without
-/// a focused button, and later Returns do nothing. Chrome's dialogs are not
-/// reachable over the DevTools protocol and have no X window of their own, so
-/// there is nothing to wait for but time.
-const DIALOG_SETTLE: Duration = Duration::from_millis(2500);
+/// How long to leave Chrome alone after the device has answered before acting
+/// on its dialog. The dialog Chrome shows while the authenticator is still
+/// working is not the one to answer, and input that comes too close to the
+/// moment the dialog changes is dropped (see `BrowserAction::ContinueAccount`).
+/// Chrome's dialogs are not reachable over the DevTools protocol and have no
+/// X window of their own, so there is nothing to wait for but time.
+const DIALOG_SETTLE: Duration = Duration::from_millis(1000);
 
 /// A page action that did not end the way a test asked for, with everything
 /// needed to see why.
@@ -312,22 +337,29 @@ impl Failure {
 /// What the page reported for one action: `{ op, ok, summary, detail }`.
 pub type Outcome = Value;
 
-/// A key pressed in Chrome's own window once the device has finished.
+/// What to do in Chrome's own window once the device has finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BrowserKey {
-    /// Activate the dialog's default button.
-    Return,
-    /// Dismiss the dialog.
+pub enum BrowserAction {
+    /// Press Escape: dismiss the dialog.
     Escape,
-}
-
-impl BrowserKey {
-    fn name(self) -> &'static str {
-        match self {
-            BrowserKey::Return => "Return",
-            BrowserKey::Escape => "Escape",
-        }
-    }
+    /// Click "Continue" in the account picker of a sign-in without a
+    /// username.
+    ///
+    /// A key cannot be used here. Until the authenticator has answered, the
+    /// dialog shows something else with the keyboard focus on one of its own
+    /// controls ("Use a phone or tablet", "Turn on" for Bluetooth, "Use a
+    /// different passkey"), and Return would pick that instead. Only once the
+    /// answer is in does the account picker take the place of that sheet, so
+    /// "Continue" is clicked where it is known to sit: on the other sheets
+    /// that spot is blank, or the "USB security key" row of the mechanism
+    /// selector, which selects the very transport the device answers on.
+    ///
+    /// Chrome drops a click that comes within a double-click interval of the
+    /// dialog changing sheets or of its previous input there — and a dropped
+    /// click counts as input, so clicks closer together than that never get
+    /// through. That is why the first attempt waits for `DIALOG_SETTLE` and
+    /// the gaps between attempts grow (see `Env::run_action`).
+    ContinueAccount,
 }
 
 /// Everything one test needs: RP server, simulator, Chrome.
@@ -416,30 +448,30 @@ impl Env {
         self.run_action(action, touch, None)
     }
 
-    /// Like [`Env::act`], and once the device is done press `key` in Chrome
-    /// until the page reports an outcome. Some ceremonies only move on when
-    /// the user answers a dialog of the browser itself:
+    /// Like [`Env::act`], and once the device is done carry out `answer` in
+    /// Chrome until the page reports an outcome. Some ceremonies only move on
+    /// when the user answers a dialog of the browser itself:
     ///
     /// * a sign-in without a username shows an account picker ("Use a saved
-    ///   passkey for …"); Return picks the listed account;
+    ///   passkey for …"); clicking "Continue" picks the listed account;
     /// * declining on the device makes Chrome ask for a PIN instead ("PIN
     ///   required"); Escape cancels and the request fails;
     /// * an already registered device makes Chrome show "Try a different
     ///   device"; Escape closes it and the request fails.
-    pub fn act_then_press(
+    pub fn act_then(
         &mut self,
         action: &str,
         touch: Touch,
-        key: BrowserKey,
+        answer: BrowserAction,
     ) -> Result<Outcome, Failure> {
-        self.run_action(action, touch, Some(key))
+        self.run_action(action, touch, Some(answer))
     }
 
     fn run_action(
         &mut self,
         action: &str,
         touch: Touch,
-        key: Option<BrowserKey>,
+        answer: Option<BrowserAction>,
     ) -> Result<Outcome, Failure> {
         let mut steps = Vec::new();
         // `__rp.last` belongs to this action once the page's sequence number
@@ -470,10 +502,18 @@ impl Env {
         }
         let pending = format!("window.__rp.seq > {seq_before} ? window.__rp.last : null");
 
-        let deadline = Instant::now() + Duration::from_secs(45);
-        // Set on the first pass after the device is done with a key to press.
-        let mut key_allowed_at: Option<Instant> = None;
-        let mut last_key = Instant::now() - Duration::from_secs(1);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(45);
+        // How many prompts the device had answered when it was last seen done
+        // (back to idle after answering one).
+        let mut answered_when_done = 0usize;
+        let mut device_done_at: Option<Instant> = None;
+        // How long to leave before answering Chrome's dialog again. Doubled
+        // after every attempt that did not end the action: Chrome forgets an
+        // answer it dropped only after a while (see
+        // `BrowserAction::ContinueAccount`).
+        let mut answer_gap = DIALOG_SETTLE;
+        let mut last_answer: Option<Instant> = None;
         self.screen_trail.clear();
         self.device_log.clear();
         let result = loop {
@@ -494,23 +534,36 @@ impl Env {
             if outcome.is_object() {
                 break Ok(outcome);
             }
-            if key.is_some()
-                && key_allowed_at.is_none()
-                && matches!(self.sim.state(), ScreenState::Idle)
-            {
-                key_allowed_at = Some(Instant::now() + DIALOG_SETTLE);
+            let idle = matches!(self.sim.state(), ScreenState::Idle);
+            // The device has just finished answering a prompt.
+            if idle && steps.len() > answered_when_done {
+                answered_when_done = steps.len();
+                device_done_at = Some(Instant::now());
+                // Whatever Chrome shows next is a new dialog: it gets the
+                // full wait, and the gaps between attempts start over.
+                last_answer = None;
+                answer_gap = DIALOG_SETTLE;
             }
             // The device is done and the page is still waiting: Chrome is
-            // showing its own dialog. Give it time to settle before the first
-            // key (see `DIALOG_SETTLE`), then keep pressing.
-            if let Some(key) = key
-                && matches!(self.sim.state(), ScreenState::Idle)
-                && let Some(allowed_at) = key_allowed_at
-                && Instant::now() >= allowed_at
-                && last_key.elapsed() >= Duration::from_millis(400)
+            // showing its own dialog. It is complete only once Chrome has the
+            // device's answer, so the dialog is left alone for `DIALOG_SETTLE`
+            // from when the device went back to idle after answering a prompt.
+            // A device that shows no prompt at all answers without asking, as
+            // soon as the action starts, and the wait is taken from there.
+            // (The device is idle before the request reaches it as well,
+            // which is why being idle alone does not count.)
+            if let Some(answer) = answer
+                && idle
+                && Instant::now() >= device_done_at.unwrap_or(started) + DIALOG_SETTLE
+                && last_answer.is_none_or(|last| last.elapsed() >= answer_gap)
             {
-                last_key = Instant::now();
-                if let Err(e) = self.chrome.press_key(key.name()) {
+                last_answer = Some(Instant::now());
+                answer_gap = answer_gap.saturating_mul(2);
+                let done = match answer {
+                    BrowserAction::Escape => self.chrome.press_key("Escape"),
+                    BrowserAction::ContinueAccount => self.chrome.click_continue(),
+                };
+                if let Err(e) = done {
                     break Err(Failure {
                         message: format!("`{action}`: {e}"),
                         outcome: None,
@@ -579,7 +632,8 @@ impl Env {
         text
     }
 
-    /// Save a screenshot and build the full report for `failure`.
+    /// Save a screenshot and Chrome's device log, and build the full report
+    /// for `failure`.
     pub fn report(&mut self, failure: &Failure) -> String {
         self.record_screen();
         self.collect_device_log();
@@ -598,6 +652,28 @@ impl Env {
                 "\n  screenshot: {}",
                 self.artifacts.join("failure.png").display()
             ));
+        }
+        // Chrome's view of the authenticator, which says where a request that
+        // never came back got stuck. Reading it moves the focus away from the
+        // app, which is harmless now that the case has failed.
+        let log_path = self.artifacts.join("chrome-device-log.txt");
+        match self.chrome.device_log() {
+            Ok(log) => {
+                let _ = std::fs::write(&log_path, &log);
+                text.push_str(&format!(
+                    "\n  Chrome device log ({}, newest first):",
+                    log_path.display()
+                ));
+                let is_authenticator_news = |line: &&str| {
+                    line.starts_with("FIDO ")
+                        || line.starts_with("HID ")
+                        || line.starts_with("    ")
+                };
+                for line in log.lines().filter(is_authenticator_news).take(40) {
+                    text.push_str(&format!("\n    {line}"));
+                }
+            }
+            Err(e) => text.push_str(&format!("\n  Chrome device log: unavailable ({e})")),
         }
         text.push_str(&format!("\n  artifacts: {}", self.artifacts.display()));
         text

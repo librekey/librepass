@@ -29,6 +29,35 @@ const CHROME_NAMES: [&str; 5] = [
 /// How long a single DevTools call may wait for its reply.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Turns `chrome://device-log` into one line per entry — `<category> <level>
+/// [hh:mm:ss] <message>`, continuation lines indented — newest first. The
+/// page lists category, level, timestamp and message as separate lines.
+const DEVICE_LOG_SCRIPT: &str = r#"(() => {
+  const app = document.querySelector('device-log-app');
+  const root = app && app.shadowRoot;
+  if (!root) return 'device-log-app has no shadow root (page not ready?)';
+  const lines = root.textContent.split('\n').map((s) => s.trim()).filter(Boolean);
+  // The header ends with the last entry of its list of log types.
+  const header = lines.lastIndexOf('USB');
+  const categories = new Set(['Bluetooth', 'Camera', 'Display', 'Extensions', 'FIDO', 'Firmware',
+    'Geolocation', 'HID', 'Login', 'Memory', 'Network', 'Power', 'Printer', 'Serial', 'USB']);
+  const levels = new Set(['Error', 'User', 'Event', 'Debug']);
+  const out = [];
+  let category = '', level = '', entry = null;
+  const flush = () => {
+    if (entry) out.push(`${entry.category} ${entry.level} [${entry.time}] ${entry.text.join('\n    ')}`);
+  };
+  for (const line of lines.slice(header + 1)) {
+    if (categories.has(line)) { flush(); category = line; entry = null; continue; }
+    if (levels.has(line)) { level = line; continue; }
+    const stamp = /^\[(\d\d:\d\d:\d\d)\]$/.exec(line);
+    if (stamp) { flush(); entry = { category, level, time: stamp[1], text: [] }; continue; }
+    if (entry) entry.text.push(line);
+  }
+  flush();
+  return out.join('\n');
+})()"#;
+
 /// Locate an executable on `PATH`.
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -125,10 +154,11 @@ fn start_display(stderr: &File) -> Result<(Option<Child>, String), String> {
     ))
 }
 
-/// Turn off "offer to translate" in the fresh profile. Chrome's translate
-/// dialog is tab-modal and takes the keyboard focus away from the WebAuthn
-/// dialog that opens next to it, which leaves the passkey account picker
-/// without a focused default button.
+/// Turn off "offer to translate" in the fresh profile. The test site is in
+/// Chinese and the browser's UI language is not, so Chrome would otherwise
+/// open its translate bubble next to the page — another of the browser's
+/// own windows in the way of the keys meant for its WebAuthn dialog, which
+/// go to whatever has the keyboard focus.
 fn disable_translate_prompt(profile_dir: &Path) {
     let preferences = profile_dir.join("Default").join("Preferences");
     let _ = std::fs::create_dir_all(preferences.parent().expect("parent directory"));
@@ -224,12 +254,26 @@ impl Chrome {
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--window-size=1280,900")
+            // `click_continue` finds a button of Chrome's dialog from the
+            // window's geometry in pixels, which must not depend on the scale
+            // of the display (a HiDPI desktop, when Xvfb is missing).
+            .arg("--force-device-scale-factor=1")
             .arg("about:blank")
             .env("DISPLAY", &display)
             .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr.try_clone().map_err(|e| e.to_string())?));
+        // `LIBREPASS_E2E_DEBUG_PORT`: also take DevTools clients on this TCP
+        // port while a case runs, to look over the test's shoulder —
+        // `chrome://device-log` there shows the CTAP2 exchange and why Chrome
+        // set a device aside.
+        if let Some(port) = std::env::var_os("LIBREPASS_E2E_DEBUG_PORT") {
+            command.arg(format!(
+                "--remote-debugging-port={}",
+                port.to_string_lossy()
+            ));
+        }
         // SAFETY: only async-signal-safe calls (fcntl, dup2, close) run between
         // fork and exec.
         unsafe {
@@ -400,10 +444,69 @@ impl Chrome {
         std::fs::write(path, bytes).map_err(|e| e.to_string())
     }
 
+    /// What Chrome made of the authenticator: the entries of
+    /// `chrome://device-log`, newest first — the CTAP2 exchange, and the
+    /// reason Chrome set a device aside ("FIDO HID device timeout", "CBOR
+    /// parse error from GetInfo response", ...).
+    ///
+    /// Reading the log means opening a tab, which takes the focus away from
+    /// the app, and a WebAuthn request of a page without focus fails on the
+    /// spot ("NotAllowedError: ... because the page does not have focus").
+    /// Call it only once the case has already failed.
+    pub fn device_log(&mut self) -> Result<String, String> {
+        let created = self.call(
+            None,
+            "Target.createTarget",
+            json!({ "url": "chrome://device-log/" }),
+        )?;
+        let target = created["targetId"]
+            .as_str()
+            .ok_or_else(|| format!("Target.createTarget returned {created}"))?
+            .to_string();
+        let attached = self.call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target, "flatten": true }),
+        )?;
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| format!("Target.attachToTarget returned {attached}"))?
+            .to_string();
+        // The page hands out the log in batches, seconds apart: read until
+        // it has been quiet for a while, not merely until two reads agree.
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let quiet_after = Duration::from_millis(2500);
+        let mut text = String::new();
+        let mut last_change = Instant::now();
+        while last_change.elapsed() < quiet_after && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(300));
+            let fresh = self.device_log_text(&session)?;
+            if fresh != text {
+                text = fresh;
+                last_change = Instant::now();
+            }
+        }
+        let _ = self.call(None, "Target.closeTarget", json!({ "targetId": target }));
+        Ok(text)
+    }
+
+    fn device_log_text(&mut self, session: &str) -> Result<String, String> {
+        let read = self.call(
+            Some(session),
+            "Runtime.evaluate",
+            json!({ "expression": DEVICE_LOG_SCRIPT, "returnByValue": true }),
+        )?;
+        read["result"]["value"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("chrome://device-log could not be read: {read}"))
+    }
+
     /// Press a key in the focused window. Chrome's own WebAuthn dialogs (the
-    /// account picker of a sign-in without a username, the PIN prompt, the
-    /// "already registered" notice) are browser UI, out of reach of the
-    /// DevTools protocol, so the key goes through X.
+    /// "PIN required" prompt after a decline on the device, the "already
+    /// registered" notice) are browser UI, out of reach of the DevTools
+    /// protocol, so the key goes through X. The account picker is answered
+    /// with a click instead (`click_continue`).
     pub fn press_key(&self, key: &str) -> Result<(), String> {
         let status = Command::new("xdotool")
             .env("DISPLAY", &self.display)
@@ -419,6 +522,77 @@ impl Chrome {
             .success()
             .then_some(())
             .ok_or_else(|| format!("xdotool key {key} failed"))
+    }
+
+    /// Run an xdotool query on the test's display and return what it printed.
+    fn xdotool(&self, args: &[&str]) -> Result<String, String> {
+        let output = Command::new("xdotool")
+            .env("DISPLAY", &self.display)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| {
+                format!("xdotool (required for Chrome's own dialogs) could not be started: {e}")
+            })?;
+        if !output.status.success() {
+            // `xdotool search` exits with 1 when nothing on the display
+            // matches, which is an answer, not a failure.
+            if args.first() == Some(&"search") && output.status.code() == Some(1) {
+                return Ok(String::new());
+            }
+            return Err(format!(
+                "xdotool {} failed with {}",
+                args.join(" "),
+                output.status
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Click "Continue" in the account picker of a sign-in without a username
+    /// (see `BrowserAction::ContinueAccount`).
+    ///
+    /// The picker is 450 px wide, centred at the top of the browser window,
+    /// and its "Continue" button sits at a fixed offset from the top centre
+    /// of the window, so the button is located from the window's geometry
+    /// instead of from a place on the screen. The widest visible Chrome
+    /// window on the display is taken for the browser window: on the display
+    /// the test starts for itself there is no other.
+    pub fn click_continue(&self) -> Result<(), String> {
+        // Where "Continue" sits: 160 px right of the window's centre line
+        // (the button is on the right of the picker's bottom row) and 384 px
+        // below the window's top edge (title bar and toolbar included).
+        const CONTINUE_FROM_TOP_CENTRE: (i32, i32) = (160, 384);
+
+        // Every visible Chrome window with its width and origin.
+        let mut windows = Vec::new();
+        for class in ["google-chrome", "chromium"] {
+            let found = self.xdotool(&["search", "--onlyvisible", "--classname", class])?;
+            for id in found.split_whitespace() {
+                let geometry = self.xdotool(&["getwindowgeometry", "--shell", id])?;
+                let field = |prefix: &str| {
+                    geometry
+                        .lines()
+                        .find_map(|line| line.strip_prefix(prefix))
+                        .and_then(|value| value.trim().parse::<i32>().ok())
+                };
+                if let (Some(x), Some(y), Some(width)) = (field("X="), field("Y="), field("WIDTH="))
+                {
+                    windows.push((width, (x, y)));
+                }
+            }
+        }
+        let Some((width, (x, y))) = windows.into_iter().max_by_key(|(width, _)| *width) else {
+            return Ok(());
+        };
+        let (x, y) = (
+            x + width / 2 + CONTINUE_FROM_TOP_CENTRE.0,
+            y + CONTINUE_FROM_TOP_CENTRE.1,
+        );
+        let (x, y) = (x.to_string(), y.to_string());
+        self.xdotool(&["mousemove", &x, &y, "click", "1"])?;
+        Ok(())
     }
 }
 

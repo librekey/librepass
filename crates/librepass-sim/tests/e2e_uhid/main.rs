@@ -1,28 +1,32 @@
 //! Browser end-to-end tests of the simulator's passkey feature.
 //!
-//! A real Chrome talks to a real relying party (the `anycms-user` WebAuthn
-//! stack behind the React test site in `e2e/`), and the authenticator is the
+//! A real Chrome talks to a real relying party, and the authenticator is the
 //! LibrePass simulator exposed as a virtual FIDO HID device through
 //! `/dev/uhid`. Nothing between the browser and the authenticator is faked:
 //! the CTAPHID frames cross the kernel's uhid/hidraw path exactly as they
 //! would with a USB key.
 //!
+//! The relying party is anycms-user's own `webauthn_e2e` example (the
+//! `anycms-user` WebAuthn stack serving the React test site in `e2e/web`), so
+//! the code under test on the web side is the library's own example.
+//!
 //! The tests play both ends. On the device side they read the OLED state and
 //! press the virtual keypad (`#` confirms, `*` declines, the PIN is typed);
-//! on the web side they click the React app and assert what the relying party
-//! concluded.
+//! on the web side they click the React app, answer the dialogs of the
+//! browser itself with xdotool, and assert what the relying party concluded.
 //!
 //! Prerequisites (see `e2e/README.md`): Linux with a writable `/dev/uhid`
-//! (`just udev-install`), Chrome/Chromium, Xvfb and xdotool, and the RP
-//! server and web app built by `just e2e`. Start everything with
-//! `just e2e`; tests are serialised because they share the virtual device.
+//! (`just udev-install`), Chrome/Chromium, Xvfb and xdotool, an anycms-user
+//! checkout next to the LibreKey workspace, and the example and web app
+//! built by `just e2e`. Start everything with `just e2e`; tests are
+//! serialised because they share the virtual device.
 
 #[macro_use]
 mod support;
 
 use serde_json::json;
 
-use support::{BrowserKey, Env, Outcome, Touch, flag_names, ok, page_error, serial, summary};
+use support::{BrowserAction, Env, Outcome, Touch, flag_names, ok, page_error, serial, summary};
 
 /// authenticatorData flags: user present.
 const UP: u64 = 0x01;
@@ -254,7 +258,11 @@ fn discoverable_passkey_signs_in_without_a_username() {
     // user picks the account in Chrome's dialog, and the RP identifies the
     // user from the assertion.
     let out = ok(
-        env.act_then_press("discoverable-login", Touch::Approve, BrowserKey::Return),
+        env.act_then(
+            "discoverable-login",
+            Touch::Approve,
+            BrowserAction::ContinueAccount,
+        ),
         &mut env,
     );
     check!(
@@ -312,7 +320,7 @@ fn declining_on_the_device_fails_the_enrolment() {
     // reads the device's CTAP2_ERR_OPERATION_DENIED as "built-in UV failed"
     // and asks for a PIN instead ("PIN required"); the user gives up there.
     let out = page_error(
-        env.act_then_press("enroll-passkey", Touch::Deny, BrowserKey::Escape),
+        env.act_then("enroll-passkey", Touch::Deny, BrowserAction::Escape),
         &mut env,
     );
     check!(
@@ -381,7 +389,7 @@ fn enrolling_the_same_device_again_is_rejected() {
     // answers CTAP2_ERR_CREDENTIAL_EXCLUDED without bothering the user, and
     // Chrome shows "You already registered this device" until it is closed.
     let out = page_error(
-        env.act_then_press("enroll-passkey", Touch::Approve, BrowserKey::Escape),
+        env.act_then("enroll-passkey", Touch::Approve, BrowserAction::Escape),
         &mut env,
     );
     check!(
