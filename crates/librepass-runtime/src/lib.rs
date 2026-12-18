@@ -964,12 +964,17 @@ mod tests {
         }
     }
 
-    impl librekey_core::platform::UiPlatform for TestPlatform {
+    impl librekey_core::platform::PromptSink for TestPlatform {
         fn set_prompt(&mut self, _prompt: librekey_core::platform::Prompt<'_>) {}
+    }
+
+    impl librekey_core::platform::UserInput for TestPlatform {
         fn poll_user(&mut self) -> librekey_core::platform::UserEvent {
             librekey_core::platform::UserEvent::None
         }
     }
+
+    impl librekey_core::platform::UiPlatform for TestPlatform {}
 
     impl DevicePlatform for TestPlatform {}
 
@@ -990,14 +995,57 @@ mod tests {
         let runtime =
             Runtime::spawn(cfg, TestPlatform).expect("legacy state must be reset, not fatal");
         // The fresh snapshot committed by enabling onboard PIN mode uses the
-        // current magic.
+        // layout the linked core writes for this vault (large-blob array
+        // embedded in the snapshot). Pin the magic: if the core's layout for
+        // this storage changes, `FileStorage::has_legacy_snapshot` must be
+        // revisited.
         let raw = std::fs::read(&path).unwrap();
+        let header_len = librepass_core::vault::HEADER_LEN;
+        assert_eq!(
+            &raw[header_len..header_len + 4],
+            &librekey_core::state::LEGACY_MAGIC_LKS6,
+            "vault should hold a fresh snapshot in the embedded layout"
+        );
         assert!(
-            raw.windows(4)
-                .any(|w| w == librekey_core::state::STATE_MAGIC),
-            "vault should hold a fresh LKS5 snapshot"
+            !raw.windows(4).any(|w| w == b"LKS4"),
+            "the unreadable LKS4 snapshot must be gone"
         );
         drop(runtime);
+    }
+
+    #[test]
+    fn snapshot_committed_by_the_engine_is_kept_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("vault.dat");
+
+        // First start: enabling onboard PIN mode commits a fresh snapshot.
+        let mut cfg = RuntimeConfig::new(&path);
+        cfg.onboard_pin = true;
+        drop(Runtime::spawn(cfg, TestPlatform).expect("fresh vault must start"));
+        let first = std::fs::read(&path).unwrap();
+        assert!(
+            first.len() > librepass_core::vault::HEADER_LEN,
+            "a snapshot must have been committed"
+        );
+        let storage = FileStorage::open(&path, None).unwrap();
+        assert!(
+            !storage.has_legacy_snapshot(),
+            "a snapshot written by this build must not count as legacy"
+        );
+        drop(storage);
+
+        // Second start: onboard PIN mode is already enabled, so nothing is
+        // committed and the vault must be byte-for-byte untouched. Mistaking
+        // the engine's own layout for a legacy one would reset the snapshot
+        // here and lose every passkey.
+        let mut cfg = RuntimeConfig::new(&path);
+        cfg.onboard_pin = true;
+        drop(Runtime::spawn(cfg, TestPlatform).expect("restart must succeed"));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            first,
+            "a restart must not rewrite the vault"
+        );
     }
 
     #[test]

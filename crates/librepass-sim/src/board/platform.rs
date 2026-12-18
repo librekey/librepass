@@ -26,7 +26,8 @@ use std::time::Instant;
 
 use librekey_core::error::CtapError;
 use librekey_core::platform::{
-    Operation, PinBuffer, PinInput, PinPurpose, Prompt, Rng, TransportId, UiPlatform, UserEvent,
+    Operation, PinBuffer, PinInput, PinPurpose, Prompt, PromptSink, Rng, TransportId, UiPlatform,
+    UserEvent, UserInput,
 };
 use librekey_core::ui::{self, LedMode, UiProfile, UiView};
 use librepass_runtime::{DevicePlatform, HostEvent, LogLevel};
@@ -668,14 +669,26 @@ impl Rng for SimPlatform {
     }
 }
 
-impl UiPlatform for SimPlatform {
+impl PromptSink for SimPlatform {
     fn set_prompt(&mut self, prompt: Prompt<'_>) {
         self.set_prompt_impl(prompt);
     }
+}
 
+impl UserInput for SimPlatform {
     fn poll_user(&mut self) -> UserEvent {
         let now = self.now_ms();
         self.poll_at(now)
+    }
+}
+
+/// `SimPlatform` keeps the defaults for transport mask and clock; its
+/// behaviour lives in [`PromptSink`] and [`UserInput`].
+impl UiPlatform for SimPlatform {
+    /// The virtual OLED shows touch prompts, so a reset is not limited to
+    /// the power-up window that protects display-less boards.
+    fn has_display(&self) -> bool {
+        true
     }
 }
 

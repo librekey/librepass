@@ -3,9 +3,9 @@
 //! presence policy.
 //!
 //! `librekey-core` tells the platform what it is waiting for via
-//! [`Platform::set_prompt`] (`Prompt::Touch` for a physical confirmation,
+//! [`PromptSink::set_prompt`] (`Prompt::Touch` for a physical confirmation,
 //! `Prompt::Pin` for onboard PIN entry) and polls semantic [`UserEvent`]s via
-//! [`Platform::poll_user`]. On a desktop the "touch button" becomes a terminal
+//! [`UserInput::poll_user`]. On a desktop the "touch button" becomes a terminal
 //! confirmation (or an automatic approval in simulation mode).
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use librekey_core::platform::{
-    Operation, PinBuffer, PinInput, PinPurpose, Prompt, Rng, UiPlatform, UserEvent,
+    Operation, PinBuffer, PinInput, PinPurpose, Prompt, PromptSink, Rng, UiPlatform, UserEvent,
+    UserInput,
 };
 
 /// Onboard PIN prompt currently shown by the authenticator.
@@ -239,7 +240,7 @@ impl Rng for DesktopPlatform {
     }
 }
 
-impl UiPlatform for DesktopPlatform {
+impl PromptSink for DesktopPlatform {
     fn set_prompt(&mut self, prompt: Prompt<'_>) {
         match prompt {
             Prompt::None => {
@@ -284,7 +285,9 @@ impl UiPlatform for DesktopPlatform {
             }
         }
     }
+}
 
+impl UserInput for DesktopPlatform {
     fn poll_user(&mut self) -> UserEvent {
         match (self.mode, self.prompt) {
             (PresenceMode::Auto, PromptState::Touch) => UserEvent::Confirm,
@@ -303,6 +306,18 @@ impl UiPlatform for DesktopPlatform {
             },
             _ => UserEvent::None,
         }
+    }
+}
+
+/// `DesktopPlatform` keeps the default transport mask and clock; everything
+/// it customises lives in [`PromptSink`] and [`UserInput`].
+impl UiPlatform for DesktopPlatform {
+    /// The product GUI shows every touch prompt (including a pending
+    /// `authenticatorReset`) in a window, so it counts as a display. Without
+    /// one the core only accepts a reset during the first seconds after
+    /// start-up (CTAP 2.1 §6.6).
+    fn has_display(&self) -> bool {
+        true
     }
 }
 

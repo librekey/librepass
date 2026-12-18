@@ -125,13 +125,27 @@ fn items_init_add_list_get_otp_export_import_remove() {
     let gh_id = gh["id"].as_i64().unwrap().to_string();
     let user = ok(dir, pw, &["items", "get", &gh_id, "-f", "username"]);
     assert_eq!(user.trim(), "alice");
-    let otp = ok(dir, pw, &["items", "otp", &gh_id]);
-    let otp = otp.trim();
-    assert_eq!(otp.len(), 6);
-    assert!(otp.chars().all(|c| c.is_ascii_digit()));
-    let pretty = ok(dir, pw, &["items", "get", &gh_id]);
-    assert!(pretty.contains("••••••"), "{pretty}");
-    assert!(pretty.contains(otp), "{pretty}");
+    // Each CLI call computes the TOTP code at its own start and codes rotate
+    // every 30 s, so a rotation between `items otp` and `items get` makes the
+    // two legitimately differ. Retry in the next window (which then starts
+    // almost fresh); a real mismatch repeats in every window.
+    let mut mismatch = None;
+    for _ in 0..3 {
+        let otp = ok(dir, pw, &["items", "otp", &gh_id]);
+        let otp = otp.trim().to_string();
+        assert_eq!(otp.len(), 6);
+        assert!(otp.chars().all(|c| c.is_ascii_digit()));
+
+        let pretty = ok(dir, pw, &["items", "get", &gh_id]);
+        assert!(pretty.contains("••••••"), "{pretty}");
+        mismatch = (!pretty.contains(&otp)).then_some((otp, pretty));
+        if mismatch.is_none() {
+            break;
+        }
+    }
+    if let Some((otp, pretty)) = mismatch {
+        panic!("`items get` does not show the current TOTP code {otp}:\n{pretty}");
+    }
 
     // Export → import duplicates the items with new ids.
     let backup = dir.join("backup.json");

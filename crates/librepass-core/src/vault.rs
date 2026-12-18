@@ -17,6 +17,14 @@
 //! `write tmp -> fsync -> rename`, matching the snapshot semantics the
 //! `librekey-core` storage trait expects. A fresh nonce is generated for
 //! every commit.
+//!
+//! The snapshot is stored in the core's *embedded* layout: this storage does
+//! not provide a dedicated large-blob region ([`Storage::supports_large_blobs`]
+//! is `false`), so the core keeps the large-blob array inside the snapshot
+//! (magic `"LKS\x06"`, [`LEGACY_MAGIC_LKS6`]) instead of using the split
+//! layout (`"LKS\x07"`, [`STATE_MAGIC`]). That keeps the vault file format
+//! unchanged; [`FileStorage::has_legacy_snapshot`] relies on it when deciding
+//! which snapshots are safe to keep.
 
 use std::fs;
 use std::io::Write;
@@ -26,7 +34,9 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use librekey_core::crypto::hmac_sha256;
 use librekey_core::error::StorageError;
-use librekey_core::state::{MAX_STATE_LEN, STATE_MAGIC};
+use librekey_core::state::{
+    LEGACY_MAGIC_LKS5, LEGACY_MAGIC_LKS6, MAX_STATE_LEN, STATE_MAGIC,
+};
 use librekey_core::storage::{PAGE_SIZE, Storage};
 use zeroize::Zeroize;
 
@@ -232,24 +242,38 @@ impl FileStorage {
         &self.path
     }
 
-    /// True when the decrypted snapshot was written by an older
-    /// `librekey-core` state layout (magic `LKS<n>` other than the linked
-    /// [`STATE_MAGIC`]). `librekey-core` bumps the magic on every layout
-    /// change and treats older snapshots as unreadable, which otherwise
-    /// leaves the runtime in the locked "state corrupt" state.
+    /// True when the decrypted snapshot uses a state layout the linked
+    /// `librekey-core` can no longer read (an `LKS` + ASCII version such as
+    /// `LKS4`). Such a snapshot would otherwise leave the runtime locked in
+    /// the "state corrupt" state, so [`Self::reset_legacy_snapshot`] discards
+    /// it instead.
+    ///
+    /// Layouts the core still reads are never legacy: v7 (split), v6 and v5
+    /// (embedded). This vault stores the embedded v6 layout (see the module
+    /// docs); a v5 vault is migrated to it by the next commit.
     pub fn has_legacy_snapshot(&self) -> bool {
         let bytes = &self.committed;
-        if bytes.len() < 4 || &bytes[..3] != b"LKS" || !bytes[3].is_ascii_digit() {
+        if bytes.len() < 4 {
             return false;
         }
         let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        magic != STATE_MAGIC
+        if matches!(
+            magic,
+            STATE_MAGIC | LEGACY_MAGIC_LKS6 | LEGACY_MAGIC_LKS5
+        ) {
+            return false;
+        }
+        // Since v6 the version is a raw byte, so only an `LKS` + ASCII digit
+        // magic can be legacy: a pre-v6 layout (`LKS4` and older). Any other
+        // content is left for the engine to judge rather than wiped.
+        &bytes[..3] == b"LKS" && bytes[3].is_ascii_digit()
     }
 
-    /// Apply the firmware's "format bump wipes old state" policy on the host:
-    /// discard an incompatible legacy snapshot and persist an empty snapshot
-    /// using the same encryption settings (passphrase/key/salt untouched), so
-    /// the next engine commit writes a fresh snapshot in the current layout.
+    /// Apply the firmware's "format bump wipes old state" policy on the host
+    /// for snapshots the linked core cannot read: discard the legacy snapshot
+    /// and persist an empty snapshot using the same encryption settings
+    /// (passphrase/key/salt untouched), so the next engine commit writes a
+    /// fresh snapshot in the current layout.
     /// Returns `Ok(true)` when a legacy snapshot was reset.
     pub fn reset_legacy_snapshot(&mut self) -> Result<bool, VaultError> {
         if !self.has_legacy_snapshot() {

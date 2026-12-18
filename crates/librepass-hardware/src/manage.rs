@@ -1092,7 +1092,9 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
-    use librekey_core::platform::{Prompt, Rng, TransportId, UiPlatform, UserEvent};
+    use librekey_core::platform::{
+        Prompt, PromptSink, Rng, TransportId, UiPlatform, UserEvent, UserInput,
+    };
     use librekey_core::router::Router;
     use librekey_core::storage::MemoryStorage;
 
@@ -1105,12 +1107,17 @@ mod tests {
         }
     }
 
-    impl UiPlatform for TestPlatform {
+    impl PromptSink for TestPlatform {
         fn set_prompt(&mut self, _prompt: Prompt<'_>) {}
+    }
+
+    impl UserInput for TestPlatform {
         fn poll_user(&mut self) -> UserEvent {
             UserEvent::None
         }
     }
+
+    impl UiPlatform for TestPlatform {}
 
     struct VirtualTransport {
         router: Router<MemoryStorage, TestPlatform>,

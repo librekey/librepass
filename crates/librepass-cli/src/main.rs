@@ -724,15 +724,19 @@ fn cmd_remove(cli: &Globals, credential_id: &str) -> Result<(), Error> {
     let path = vault_file(cli);
     let passphrase = resolve_passphrase(cli)?;
     let mut storage = FileStorage::open(&path, passphrase.as_deref())?;
-    let mut state = librekey_core::state::State::load(&mut storage)
+    let (mut state, large_blob) = librekey_core::state::State::load(&mut storage)
         .map_err(|e| Error::Protocol(format!("cannot load state snapshot: {e:?}")))?;
     let index = state
         .find_by_cred_id(&id)
         .ok_or_else(|| Error::InvalidInput("no credential with that ID in the vault".into()))?;
     let removed = state.creds[index];
     state.remove_credential(index);
+    // The vault keeps the large-blob array embedded in the snapshot, so it is
+    // written back together with the credential table. A vault without any
+    // committed snapshot has none yet; use the default empty array.
+    let large_blob = large_blob.unwrap_or_else(librekey_core::state::LargeBlob::fresh);
     state
-        .commit(&mut storage)
+        .commit(&mut storage, &large_blob)
         .map_err(|e| Error::Protocol(format!("cannot commit state snapshot: {e:?}")))?;
     println!(
         "removed credential {} (user: {})",

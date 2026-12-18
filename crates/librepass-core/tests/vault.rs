@@ -1,6 +1,7 @@
 //! Vault tests: encryption at rest, passphrase handling, tamper detection,
 //! atomic persistence and wipe semantics.
 
+use librekey_core::state::LEGACY_MAGIC_LKS6;
 use librekey_core::storage::Storage;
 use librepass_core::device::Device;
 use librepass_core::platform::PresenceMode;
@@ -71,6 +72,81 @@ fn encrypted_vault_roundtrip_and_failure_modes() {
     .expect("verify");
     assert!(verified.user_present);
     assert_eq!(verified.sign_count, 1);
+}
+
+/// The snapshot the engine commits must never look like a legacy one: the
+/// runtime resets legacy snapshots at start-up, which would wipe every passkey
+/// on the next launch.
+#[test]
+fn snapshot_written_by_the_engine_is_not_legacy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.dat");
+    let registration = {
+        let mut device = Device::open(&path, None, PresenceMode::Auto).unwrap();
+        register_alice(&mut device)
+    };
+
+    // The vault has no dedicated large-blob region, so the core writes the
+    // embedded layout. Pin the magic: if the core's layout for this storage
+    // changes, `FileStorage::has_legacy_snapshot` must be revisited.
+    let raw = std::fs::read(&path).unwrap();
+    assert_eq!(&raw[HEADER_LEN..HEADER_LEN + 4], &LEGACY_MAGIC_LKS6);
+
+    let mut storage = FileStorage::open(&path, None).unwrap();
+    assert!(!storage.has_legacy_snapshot());
+    assert!(!storage.reset_legacy_snapshot().unwrap());
+    drop(storage);
+
+    // v5 snapshots have the same body and stay readable, so they are kept
+    // and migrated on the next commit instead of being reset.
+    let mut lks5 = raw.clone();
+    lks5[HEADER_LEN + 3] = b'5';
+    std::fs::write(&path, &lks5).unwrap();
+    let mut storage = FileStorage::open(&path, None).unwrap();
+    assert!(!storage.has_legacy_snapshot());
+    assert!(!storage.reset_legacy_snapshot().unwrap());
+    drop(storage);
+
+    let mut device = Device::open(&path, None, PresenceMode::Auto).unwrap();
+    let assertion = login(&mut device, &AssertionOptions::new("example.com")).expect("login");
+    assert_eq!(assertion.credential_id, registration.credential_id);
+    verify_assertion(
+        "example.com",
+        &assertion.client_data_json,
+        &assertion.authenticator_data,
+        &assertion.signature,
+        &registration.public_key_cose,
+    )
+    .expect("verify after v5 migration");
+}
+
+/// Which snapshots count as legacy: only old-style `LKS` + ASCII digit
+/// layouts the core no longer reads. Everything the core can load is kept.
+#[test]
+fn legacy_detection_follows_the_layouts_the_core_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (*b"LKS4", true, "pre-v5 layout: unreadable, reset"),
+        (*b"LKS3", true, "pre-v5 layout: unreadable, reset"),
+        (*b"LKS5", false, "v5: readable, migrated on the next commit"),
+        // v6 and later encode the version as a raw byte.
+        (*b"LKS\x06", false, "v6: the layout this vault stores"),
+        (*b"LKS\x07", false, "v7: split layout"),
+        (*b"LKS\x08", false, "unknown layout: left for the engine to judge"),
+        ([0u8; 4], false, "not an LKS snapshot: left for the engine to judge"),
+    ];
+    for (i, (magic, legacy, why)) in cases.into_iter().enumerate() {
+        let path = dir.path().join(format!("vault-{i}.dat"));
+        let mut file = vec![0u8; HEADER_LEN];
+        file[0..4].copy_from_slice(&MAGIC);
+        file[4] = 1;
+        file.extend_from_slice(&magic);
+        std::fs::write(&path, &file).unwrap();
+        let storage = FileStorage::open(&path, None).unwrap();
+        assert_eq!(storage.has_legacy_snapshot(), legacy, "{why}");
+    }
+    let fresh = FileStorage::open(dir.path().join("fresh.dat"), None).unwrap();
+    assert!(!fresh.has_legacy_snapshot(), "no snapshot yet");
 }
 
 #[test]

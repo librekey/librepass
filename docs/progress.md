@@ -529,3 +529,46 @@ Windows 无虚拟 HID；macOS 虚拟 HID 需 Apple entitlement；托盘与弹窗
   结果见交付说明；`librepass-bridge` 新增传输解析与 BLE CTAP 响应解析单测。
 - **待硬件确认**：`librepass-bridge --ble --check` 与浏览器扩展经 BLE 直连完成
   create/get；桌面 BLE Just Works 连接（无配对码）实机验证。
+
+### M2.4.12 适配 librekey-core 接口变更，修复 `just desktop` 编译失败（2026-12-18）
+
+- **现象**：执行 `just desktop`，编译 `librepass-core` 失败：`set_prompt` / `poll_user`
+  不是 `UiPlatform` 的成员、`DesktopPlatform: PromptSink` / `UserInput` 未实现、找不到
+  `crypto::verify_der`；修掉后 `librepass-cli` 的 `cmd_remove` 又因 `State::load`
+  返回元组报错。
+- **根因**：兄弟项目 `librekey-core` 在本仓库上次适配（`LKS5` 时期）之后改了接口：
+  - `16b07e6`：`UiPlatform` 拆为 `PromptSink::set_prompt` + `UserInput::poll_user`；
+    large-blob 改为可拆分存储，`State::load` 返回 `(State, Option<LargeBlob>)`、
+    `State::commit` 需传入 `&LargeBlob`；
+  - `b3dc29e`：`crypto::verify_der` 门控到 `verify` feature；
+  - `824a2ef`：新增 `UiPlatform::has_display()`（默认 `false`），无显示面的平台开机
+    10 秒后拒绝 `authenticatorReset`。
+- **修复**：
+  - `DesktopPlatform`、桌面端 `ProductPlatform`、`SimPlatform` 与 hardware / runtime
+    的测试平台分别实现 `PromptSink`、`UserInput`，`UiPlatform` 只保留覆盖项；
+  - `librepass-core` 对 `librekey-core` 开启 `verify` feature（`verify_assertion*`
+    是 CLI 与测试使用的公开 API）；
+  - CLI `cmd_remove` 适配新签名，large-blob 数组随凭据表一起写回；
+  - `DesktopPlatform` / `SimPlatform` 覆盖 `has_display() -> true`：两者的界面都会
+    显示重置确认，保持"启动多久都可重置（需用户确认）"的原有行为。
+- **快照布局与旧版判定**：`FileStorage` 没有独立 large-blob 区
+  （`supports_large_blobs()` 为默认 `false`），引擎为 vault 写入的是**内嵌 v6 布局**
+  （`"LKS\x06"`），不再是 `STATE_MAGIC`（v7）。`has_legacy_snapshot` 改为显式名单：
+  `STATE_MAGIC | LEGACY_MAGIC_LKS6 | LEGACY_MAGIC_LKS5` 一律保留；只有 `LKS` + ASCII
+  数字的更早布局（`LKS4` 及以前）才重置；其余内容交给引擎判定（损坏则告警锁定，
+  不清空）。旧判定对 `"LKS\x06"` 是靠版本字节不是 ASCII 数字而放行的。
+  **策略调整**：`LKS5` 保险库不再像 M2.4.8 那样被清空——当前 core 能读 v5（布局与
+  v6 逐字节相同、凭据 ID 包裹算法未变），下次提交时原地迁移为 v6。
+- **顺带修复测试偶发失败**：`librepass-cli` 的 `items_cli` 端到端测试用两次 CLI 调用
+  （`items otp` → `items get`）比较当前 TOTP 码，但两次调用各在自己进程里取当前时间，
+  码每 30 秒轮换，跨过轮换边界就断言失败（本次验证中触发一次）。改为最多三个窗口内
+  重试：跨边界只会影响一次，真实不一致则每个窗口都复现。
+- **验证**：`just check`、`just check-linux` 通过，`cargo clippy --workspace
+  --all-targets` 无新增警告；`cargo test --workspace` 全绿（235 通过 / 0 失败 /
+  1 ignored），`items_cli` 额外重复两轮通过。新增回归测试：`legacy_detection_follows_the_layouts_the_core_reads`
+  （判定表）、`snapshot_written_by_the_engine_is_not_legacy`（引擎写入的布局不算旧版；
+  v5 迁移后登录验签通过）、`snapshot_committed_by_the_engine_is_kept_across_restarts`
+  （重启不改写 vault）。变异检查：把 `"LKS\x06"` 判为旧版时后两项失败，把 `LKS5`
+  判为旧版时第二项失败；人为让 `items get` 输出错误的 TOTP 码时 `items_cli` 仍失败。
+  `just desktop --vault <临时路径>`（Linux / Wayland）进程正常启动并持续运行、无报错，
+  重启后 vault 字节不变；窗口与托盘交互待用户手动验收。

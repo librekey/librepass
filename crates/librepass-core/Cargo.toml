@@ -6,7 +6,9 @@ license.workspace = true
 description = "Host-side core of LibrePass: encrypted vault, CTAPHID driver, WebAuthn simulation and virtual HID transports"
 
 [dependencies]
-librekey-core.workspace = true
+# `verify`: enables `crypto::verify_der`, which the host-side WebAuthn
+# assertion verification (`webauthn::verify_assertion*`) relies on.
+librekey-core = { workspace = true, features = ["verify"] }
 aes-gcm.workspace = true
 base64.workspace = true
 getrandom.workspace = true
