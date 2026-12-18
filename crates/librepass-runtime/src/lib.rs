@@ -256,6 +256,28 @@ enum RuntimeCommand {
     },
 }
 
+/// A thread serving a host transport, with the flag it stops on.
+struct Transport {
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // The HID thread destroys the virtual device on its way out and the
+        // TCP thread closes its listener; both poll the flag every few
+        // milliseconds. Waiting for that makes "the runtime is gone" and
+        // "the device is gone" the same moment. Without this the threads —
+        // and the virtual FIDO HID device, which only they could destroy —
+        // outlived the runtime until the process exited.
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// UI-side handle of the running authenticator.
 pub struct Runtime<P: DevicePlatform> {
     cmd_tx: Sender<RuntimeCommand>,
@@ -265,6 +287,9 @@ pub struct Runtime<P: DevicePlatform> {
     hid_backend: Option<&'static str>,
     /// Local `host:port` when the CTAPHID-over-TCP bridge is listening.
     tcp_addr: Option<String>,
+    /// Threads serving the host transports; stopped and joined when the
+    /// runtime is dropped.
+    _transports: Vec<Transport>,
     _platform: std::marker::PhantomData<P>,
 }
 
@@ -755,6 +780,8 @@ impl<P: DevicePlatform + Send + 'static> Runtime<P> {
             ));
         }
 
+        let mut transports: Vec<Transport> = Vec::new();
+
         let mut tcp_addr: Option<String> = None;
         if let Some(addr) = &cfg.tcp_addr {
             let listener = librepass_core::transport::tcp::bind(addr)?;
@@ -765,12 +792,17 @@ impl<P: DevicePlatform + Send + 'static> Runtime<P> {
             tcp_addr = Some(local.clone());
             let shutdown = Arc::new(AtomicBool::new(false));
             let dev = Arc::clone(&device);
-            thread::Builder::new()
+            let stop = Arc::clone(&shutdown);
+            let handle = thread::Builder::new()
                 .name("librepass-tcp".into())
                 .spawn(move || {
-                    let _ = librepass_core::transport::tcp::serve(dev, listener, shutdown);
+                    let _ = librepass_core::transport::tcp::serve(dev, listener, stop);
                 })
                 .map_err(|e| Error::Protocol(format!("cannot spawn TCP bridge thread: {e}")))?;
+            transports.push(Transport {
+                shutdown,
+                handle: Some(handle),
+            });
             let _ = events_tx.send(RuntimeEvent::Log(
                 LogLevel::Info,
                 format!("CTAPHID-over-TCP bridge listening on {local}"),
@@ -782,15 +814,16 @@ impl<P: DevicePlatform + Send + 'static> Runtime<P> {
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
             let dev = Arc::clone(&device);
             let shutdown = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&shutdown);
             let log_tx = events_tx.clone();
             // Set once the open succeeded; suppresses the duplicate "stopped"
             // error line when `open()` itself fails (reported via `ready`).
             let started = Arc::new(AtomicBool::new(false));
             let started_flag = Arc::clone(&started);
-            thread::Builder::new()
+            let handle = thread::Builder::new()
                 .name("librepass-hid".into())
                 .spawn(move || {
-                    let result = librepass_core::transport::hid::serve(dev, shutdown, ready_tx);
+                    let result = librepass_core::transport::hid::serve(dev, stop, ready_tx);
                     if started_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         match result {
                             Ok(()) => log(&log_tx, LogLevel::Info, "Virtual HID device closed"),
@@ -803,6 +836,10 @@ impl<P: DevicePlatform + Send + 'static> Runtime<P> {
                     }
                 })
                 .map_err(|e| Error::Protocol(format!("cannot spawn virtual HID thread: {e}")))?;
+            transports.push(Transport {
+                shutdown,
+                handle: Some(handle),
+            });
             match ready_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Ok(backend)) => {
                     started.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -851,6 +888,7 @@ impl<P: DevicePlatform + Send + 'static> Runtime<P> {
             vault_path: cfg.vault_path,
             hid_backend,
             tcp_addr,
+            _transports: transports,
             _platform: std::marker::PhantomData,
         })
     }
@@ -1053,5 +1091,72 @@ mod tests {
         assert_eq!(short_id(&[0xab, 0xcd, 0xef]), "abcdef");
         let full = [1u8; 32];
         assert_eq!(short_id(&full), "010101010101");
+    }
+
+    /// hidraw nodes of the virtual FIDO HID device that exist right now.
+    #[cfg(target_os = "linux")]
+    fn librepass_hidraw_nodes() -> usize {
+        let Ok(entries) = std::fs::read_dir("/sys/class/hidraw") else {
+            return 0;
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("device/uevent"))
+                    .map(|uevent| uevent.contains("HID_NAME=LibrePass Virtual Passkey"))
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    fn answers(address: &str) -> bool {
+        std::net::TcpStream::connect(address).is_ok()
+    }
+
+    /// Dropping the runtime stops its transports: the TCP bridge releases
+    /// its port and the virtual FIDO HID device is withdrawn. They used to
+    /// outlive the runtime until the process exited, so every runtime created
+    /// in a process left another identical security key behind for the next
+    /// one.
+    #[test]
+    fn dropping_the_runtime_stops_its_transports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = RuntimeConfig::new(tmp.path().join("vault.dat"));
+        cfg.tcp_addr = Some("127.0.0.1:0".to_string());
+        cfg.hid = cfg!(target_os = "linux");
+        // Without a usable /dev/uhid the device part is skipped, not failed.
+        cfg.hid_optional = true;
+        let nodes_before = librepass_hidraw_nodes();
+
+        let runtime = Runtime::spawn(cfg, TestPlatform).expect("runtime must start");
+        let address = runtime.tcp_addr().expect("tcp address").to_string();
+        assert!(answers(&address), "the TCP bridge is not listening");
+        let exposes_device = runtime.hid_backend().is_some();
+        if exposes_device {
+            // udev publishes the hidraw node a moment after the device exists.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while librepass_hidraw_nodes() <= nodes_before && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                librepass_hidraw_nodes() > nodes_before,
+                "the virtual device has no hidraw node"
+            );
+        }
+
+        drop(runtime);
+
+        assert!(!answers(&address), "the TCP bridge kept listening");
+        assert!(
+            std::net::TcpListener::bind(&address).is_ok(),
+            "the TCP port was not released"
+        );
+        if exposes_device {
+            assert_eq!(
+                librepass_hidraw_nodes(),
+                nodes_before,
+                "the virtual FIDO HID device was left behind"
+            );
+        }
     }
 }
