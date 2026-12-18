@@ -50,6 +50,12 @@ fn challenge(seed: &str) -> String {
     URL_SAFE_NO_PAD.encode(seed.as_bytes())
 }
 
+/// `--credential-id=<id>`: base64url may start with `-` (value 62, ~1/64 of
+/// IDs), and a separate `--credential-id -abc…` argument is parsed as a flag.
+fn id_arg(id: &str) -> String {
+    format!("--credential-id={id}")
+}
+
 #[test]
 fn uv_register_login_verify_and_duplicate_exclusion() {
     let tmp = tempfile::tempdir().unwrap();
@@ -169,8 +175,7 @@ fn uv_register_login_verify_and_duplicate_exclusion() {
             "login",
             "--rp-id",
             "example.com",
-            "--credential-id",
-            &cred_id,
+            &id_arg(&cred_id),
             "--challenge",
             &login_challenge,
             "--uv",
@@ -245,8 +250,7 @@ fn uv_register_login_verify_and_duplicate_exclusion() {
             "login",
             "--rp-id",
             "example.com",
-            "--credential-id",
-            &cred_id,
+            &id_arg(&cred_id),
             "--uv",
             "--pin",
             "9999",
@@ -288,8 +292,7 @@ fn uv_register_login_verify_and_duplicate_exclusion() {
             "login",
             "--rp-id",
             "example.com",
-            "--credential-id",
-            &cred_id,
+            &id_arg(&cred_id),
             "--uv",
             "--pin",
             "5678",
@@ -301,8 +304,7 @@ fn uv_register_login_verify_and_duplicate_exclusion() {
             "login",
             "--rp-id",
             "example.com",
-            "--credential-id",
-            &cred_id,
+            &id_arg(&cred_id),
             "--uv",
             "--pin",
             "1234",
@@ -321,8 +323,7 @@ fn uv_register_login_verify_and_duplicate_exclusion() {
             "login",
             "--rp-id",
             "example.com",
-            "--credential-id",
-            &cred_id,
+            &id_arg(&cred_id),
             "--uv",
             "--pin",
             "5678",
@@ -380,8 +381,7 @@ fn login_all_returns_each_discoverable_passkey() {
             "login",
             "--rp-id",
             "example.com",
-            "--credential-id",
-            &alice_id,
+            &id_arg(&alice_id),
             "--all",
         ],
     );
