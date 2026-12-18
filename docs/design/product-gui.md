@@ -42,6 +42,7 @@ LibrePass（主窗口）
 │   ├── 通行密钥    Passkeys（默认首页）
 │   ├── 活动记录    Activity
 │   ├── 安全        Security（PIN / UV / 自动锁定）
+│   ├── 硬件设备    Hardware（LibreKey 固件构建 / 烧录 / 串口监视 / 诊断验收）
 │   └── 设置        Settings（语言 / 托盘 / 启动 / 备份 / 重置）
 ├── 模态流程
 │   ├── 首次启动向导（创建保险库 → 设置 PIN → 浏览器接入）
@@ -206,6 +207,127 @@ LibrePass（主窗口）
 - 状态卡片：保险库（已解锁/锁定 + 最近解锁时间）、安全密钥通道（HID/扩展桥/离线）、
   PIN 状态、通行密钥总数。
 - 最近 5 条活动；快捷按钮“测试浏览器接入”“打开通行密钥列表”。
+
+### 5.8 硬件设备（LibreKey 上位机，已实现 M1）
+
+把兄弟项目 LibreKey 的板卡管理集成在主窗口内，不另起程序；后端逻辑在独立
+crate `librepass-hardware`（不依赖 GPUI，可单测）。
+
+- **布局**：主从分栏（IDE 风格）——顶部标题与“刷新”；左栏 340px 固定滚动区，
+  依次为**状态概览**（USB 探针 / 固件产物 / 串口 / 烧录引擎四格指标）、**固件目标**
+  （9 款板卡列表，行含状态圆点、名称、状态文字、传输说明，点击选中高亮）、
+  **工程与工具链**（工程路径、内嵌引擎版本与能力、USB 调试探针）；右栏为所选板卡
+  的**串口监视**（顶部：端口、波特率、状态、启停与控制台）、**板卡详情**（大标题、家族与状态 pill、主操作“烧录固件/重新烧录/烧录中…”与
+  “取消烧录”、ESP32 串口提示、四格元信息：烧录引擎 / 目标芯片 / Rust 目标 / 固件包、
+  固件产物块含路径/大小/时间或构建配方、进度条含步骤与已用时/百分比）、**烧录日志**。
+- **工程与引擎**：显示 LibreKey 工程路径（`--librekey-root` / `LIBREKEY_ROOT`，
+  默认 `../librekey`）、内嵌烧录引擎（`probe-rs` 0.32 / `espflash` 4.7，编译进
+  程序，无需安装外部 CLI）与当前 USB 上可见的调试探针（WCH-Link / ST-Link /
+  CMSIS-DAP / J-Link）；右侧“刷新”重新探测探针、固件与串口。
+- **固件目标**：9 款板卡（CH32V203、ESP32-C2/C3/C5/C6/C61/H2、STM32F411、RP2040）
+  逐行展示传输与板载 UI、固件 ELF（优先最新 `dist/librekey-*`，其次
+  `target/<triple>/release`，显示相对路径 / 大小 / 构建时间）、所用内置引擎与
+  烧录按钮；未构建时提示对应的 librekey `just` 配方。
+- **烧录**（进程内库调用，不启动子进程）：CH32V203 / STM32F411 / RP2040 走
+  `probe-rs` 会话（按内置目标名 `auto_attach` → ELF 下载并校验 → 内核复位；
+  WCH-Link 由 probe-rs 原生驱动，无需 `wlink`）；六款 ESP32 走 `espflash`
+  （串口 115200 连接 → 读取晶振频率 → 用 librekey 分区表构建 ESP-IDF 镜像 →
+  写入、校验并自动复位）。进度以行流式进入日志控制台，支持清空与取消（库调用
+  不可中途打断，取消在阶段间生效）；ESP32 烧录前会自动停止占用同一串口的监视。
+- **串口监视**（右栏顶部）：列出全部串口（USB 设备在前，显示 VID:PID 与产品名，标注 USB，
+  单选行可滚动、自动刷新），波特率固定为固件使用的 115200；开始/停止后逐行显示
+  控制台输出（`\n` 或 `\r` 分行，每行带 `mm:ss` 相对时间戳并去除 ANSI 颜色码，
+  ESP32 USB Serial/JTAG 或 C2 UART0）；支持暂停/继续、复制、清空；烧录日志同样支持
+  复制、清空与行数显示，并在下方展示“最近烧录”记录（板卡、结果、耗时、产物或错误）。
+- **环境自检**（左栏“固件目标”下方）：后台线程检查本机环境并显示在侧栏卡片——LibreKey
+  工程目录与版本（`Cargo.toml` `[workspace.package]` + `.git/HEAD` 短 commit，不调用
+  git）、`rustc` / `cargo` 是否可用（同时查找 `PATH` 与 `~/.cargo/bin`，Finder 启动的
+  应用也能找到）、四类构建目标（riscv32imc / riscv32imac / thumbv7em / thumbv6m）是否
+  已安装、ESP32 分区表是否存在、`just`（可选）；缺失项给出可复制的修复命令
+  （`rustup target add ...`），面板右上角显示“全部就绪 / 缺少 N 项”与“重检”。顶栏
+  “刷新”也会重新检查。环境信息同时写入“复制验收报告”的“## 环境自检”一节。
+- **诊断与验收**（右栏板卡详情下方）：**芯片信息**块——probe-rs 板（CH32V203 /
+  STM32F411 / RP2040）点击“读取芯片信息”在后台线程读取目标名、内核数量与类型、
+  内核状态（Halted/Running/Sleeping/LockedUp/Shutdown 等）以及出厂 UID（STM32F411
+  `0x1FFF_7A10`、CH32V203 `0x1FFF_F7E8`，RP2040 无 UID）；ESP32 系列提示走串口
+  控制台。**Bring-up 验收清单** 5 项：固件产物（自动）、烧录成功（本次会话记录自动）、
+  USB 枚举（`nusb` 扫描 `1209:0002` / `1209:0003` / `303a:1001`，显示产品名与序列号；
+  ESP32-C2 不适用）、芯片信息或串口输出（自动）、板载功能（人工标记通过/撤销）。
+  底部“复制验收报告”把板卡信息、清单、芯片信息与 USB 设备导出为 Markdown 到剪贴板。
+- **固件构建**：板卡详情主按钮旁新增“构建固件 / 重新构建”，直接在 LibreKey 工程里
+  执行 `cargo build --release --target <triple>`（ESP32 追加
+  `--no-default-features --features <chip>`，成功后把 `librekey-esp32` 复制为各芯片名
+  `librekey-esp32c2/c3/c5/c6/c61/h2`；与 `just` 配方等价，无需安装 `just`）。构建在
+  后台线程流式输出到右栏底部**构建日志**（状态点、行数、复制、清空、已编译 crate 数
+  与耗时），支持“停止构建”（杀掉 cargo 进程）；完成后自动刷新产物列表与验收清单。
+  构建与烧录互斥。`librepass-hardware` 的产物查找同时识别 `target/<triple>/release`
+  下的裸二进制名（cargo 实际输出），修复未打包时显示“未构建”的问题。
+- **认证器管理**（右栏“串口监视”下方）：左侧设备列表枚举 FIDO HID（`hidapi` 过滤
+  usage page `0xF1D0` / usage `0x01`，匹配 LibreKey `1209:0002` / `1209:0003`），支持
+  “扫描设备”与“读取状态”（后台线程）。状态块显示固件版本（`vX.Y.Z`）、CTAP 版本与
+  扩展、传输（USB/BLE/NFC）、选项摘要（PIN / alwaysUv / rk / largeBlobs / 强制改 PIN）、
+  最小 PIN 长度、常驻凭据数与 PIN 重试次数。操作区：PIN 管理（当前 PIN / 新 PIN 两个
+  掩码输入框，“设置 PIN”在未设置时可用、“修改 PIN”在已设置时可用）与设备配置
+  （开启/关闭 alwaysUv、设置最小 PIN 长度 4–63 +“强制下次修改 PIN”开关）。所有写操作
+  走内置 CTAPHID（64 字节 HID 报告）与 CTAP2 clientPIN（PIN/UV Auth Protocol 1：
+  ECDH P-256 + AES-256-CBC 零 IV + HMAC-SHA-256 16 字节截断）和 authenticatorConfig
+  （`toggleAlwaysUv` / `setMinPINLength`）；PIN 仅用于本次请求、成功后立即清空，输入框
+  以 `•` 掩码。固件未实现 credentialManagement（`0x0A`），因此不提供凭据枚举/删除。
+- **BLE 配对**（认证器管理下方）：ESP32 系列仅提供 BLE GATT（服务 `0xFFFD`），配对为
+  LE Secure Connections：当前固件为 Just Works（`NoInputNoOutput`，无配对码，系统允许配对请求后自动加密绑定）；旧版 KeyboardOnly 固件才显示 6 位配对码（经 USB 串口输入开发板）。
+  卡片内**主机蓝牙（扫描 / 连接）**直接驱动系统蓝牙适配器（`librepass-hardware::ble_host`，
+  基于 `btleplug`：macOS CoreBluetooth / Linux BlueZ / Windows WinRT）：
+  - “扫描设备”开启 8 秒扫描，按广播名 `LibreKey-*` 或 `0xFFFD` 服务过滤，列出名称 /
+    地址 / RSSI / `FIDO 0xFFFD` 标记；串口收到 `discovery window open for 60 s` 或
+    `BLE advertising` 时自动开始扫描（已连接时不扫）。
+  - 选中设备点击“连接”：connect（15 秒）→ `discover_services` → 校验 FIDO 服务与特征
+    `fidoControlPoint`(F1D0FFF1) / `fidoStatus`(F1D0FFF2) /
+    `fidoControlPointLength`(F1D0FFF3) / `fidoServiceRevisionBitfield`(F1D0FFF4，要求
+    FIDO2 位 `0x20`) → 读取控制点长度与版本位图 → 订阅 `fidoStatus` 通知 → 发送 FIDO
+    `PING`（载荷 `librepass-ble`）验证加密链路。鉴权特征首次访问时由系统发起配对：
+    Just Works 固件无需配对码（系统允许配对请求后自动加密绑定，直接等待 PING 验证），
+    订阅/写入等待配对完成最长 45/60 秒；只有固件发出 Passkey Entry 提示时才显示
+    “配对码”输入行（系统显示 6 位码时输入并经串口写入开发板）；Linux/Windows 可能需先
+    在系统蓝牙设置中允许配对。
+  - 链路状态块显示名称、地址、`MTU / ControlPointLen / Rev` 与验证状态（“等待链路加密 /
+    PING 验证…”→“链路已验证 · RTT x ms”），失败时显示错误与可操作提示（安全类错误
+    说明 Just Works 无需配对码、允许系统配对即可，若系统显示 6 位码再输入；超时类提示
+    按 BOOT / 靠近设备）。“断开”中止连接任务、停止通知泵并断开外设。
+  - 链路验证后“读取认证器状态”经后台线程调用 `manage::read_status_ble`：以 FIDO `MSG`
+    帧把 CTAP2 请求按 `min(ControlPointLength, MTU-3)` 分片写入 `fidoControlPoint`，
+    并从 `fidoStatus` 通知按序列号重组响应（忽略 `KEEPALIVE` 并顺延 10 秒超时，
+    `ERROR` 帧映射为可读错误）；状态块复用认证器管理的展示组件。`manage` 层抽出
+    `CtapChannel`（`CtapHidChannel` 走 USB HID 64 字节报告，`BleCtapChannel` 走 FIDO BLE
+    `MSG` 帧），PIN / alwaysUv / 最小 PIN 等 `run_action_ble` 同样可用。
+  - 后台线程持单线程 Tokio 运行时与唯一适配器事件流，命令经无锁通道下发、事件
+    （`Ready / Scan / Devices / Connecting / Connected / Verified / Failed /
+    Disconnected / Error`）由 UI 每帧轮询，不阻塞渲染；模型数据 `BleLinkInfo` 记录
+    连接参数与验证标记。
+  - 阶段状态机仍由串口日志驱动（`LibreKey: discovery window open for 60 s`、
+    `BLE advertising`、`enter 6-digit pairing passkey`、`enter 6 digits`、
+    `passkey entry timed out/cancelled`、`BLE host connected (pairing/bonded)`、
+    `BLE pairing complete/failed`、`BLE disconnected`、
+    `authenticator reset, BLE bonds cleared`）：未开始 / 发现窗口（60 秒倒计时 + 进度
+    条，广播开始时保持倒计时）/ 广播中 / 等待配对码（仅旧版 Passkey Entry 固件，自动
+    聚焦输入框）/ 主机已连接 / 已配对 / 配对失败 / 配对超时；显示当前目标广播名
+    （`LibreKey-C2/C3/C5/C6/C61/H2`）、最近事件与相对时间。Just Works 固件从主机已连接
+    直接到已配对，不出现配对码输入行。需要配对码时输入 6 位数字后按 Enter 或点击
+    “发送配对码”，经已打开的 `SerialSession::write` 写入 `"<码>\r"`（串口监视需开启且
+    未暂停）；串口日志仅记录“已通过串口发送 6 位配对码”，不回显配对码。跨平台差异见
+    `docs/platforms.md`。
+- **UI pump 重入保护（macOS）**：`spawn_ui_pump` 在窗口存活时改用 `update_in`（内部
+  `try_borrow_mut`）；若 macOS 在输入事件派发（App 已被可变借用）期间重入主队列任务，
+  本次 tick 直接跳过并在 16 ms 后重试，不再触发 `RefCell already borrowed` panic/abort。
+  窗口隐藏到托盘（无窗口句柄）时仍走普通 `update` 路径；`window_alive` 原子标记由
+  `open_window_for` / `hide_to_tray` 维护。
+- **键盘路由与并发安全**：硬件页的文本输入（配对码 / 当前 PIN / 新 PIN / 最小长度）
+  由 `AppView::on_key_down` 优先转交 `HardwarePage::handle_key`（Esc 失焦、Enter 提交、
+  Backspace 删除、仅接收可打印 ASCII 并按字段限制长度）。macOS 上 IOKit 枚举不可并发：
+  `librepass-hardware` 用进程级 `lock_hardware_enum()` 串行化 `list_ports`、
+  `list_debug_probes`、`usb_devices`、`list_fido_devices` 与 `HidTransport::open`；
+  烧录或认证器操作进行中时暂停周期性刷新与设备重扫，避免与活动设备会话重叠。
+- 不要求连接硬件即可查看引擎、固件产物、串口与 FIDO 设备列表；烧录/串口/配对结果由用户
+  在真实板卡上验收。
 
 ---
 

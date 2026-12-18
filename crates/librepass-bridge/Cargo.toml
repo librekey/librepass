@@ -1,0 +1,20 @@
+[package]
+name = "librepass-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Chrome native-messaging bridge: forwards browser WebAuthn ceremonies to LibrePass over TCP or directly to a BLE LibreKey board"
+
+[[bin]]
+name = "librepass-bridge"
+path = "src/main.rs"
+
+[dependencies]
+librepass-core.workspace = true
+librepass-hardware.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+librekey-core.workspace = true
+tempfile.workspace = true

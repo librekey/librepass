@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 librepass-core.workspace = true
 librepass-runtime.workspace = true
+librepass-hardware.workspace = true
 librepass-vault.workspace = true
 librekey-core.workspace = true
 

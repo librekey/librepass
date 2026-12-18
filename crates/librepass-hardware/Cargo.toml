@@ -1,0 +1,35 @@
+[package]
+name = "librepass-hardware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LibreKey hardware companion backend for LibrePass: board catalog, firmware artifact discovery, embedded flashing (probe-rs / espflash) and serial console"
+
+[dependencies]
+# Embedded flashing engines: no external CLI tools required.
+probe-rs = { version = "0.32", default-features = false, features = ["builtin-targets", "builtin-formats"] }
+espflash = { version = "4.7", default-features = false, features = ["serialport"] }
+serialport = { version = "4", default-features = false }
+# USB enumeration for runtime device identity (same pure-Rust stack as probe-rs).
+nusb = "0.2"
+# CBOR + crypto primitives reused from the sibling LibreKey protocol core
+# (CTAPHID framing, clientPIN protocol 1, authenticatorConfig management).
+librekey-core.workspace = true
+# FIDO over BLE frame split/assembly (shared with the LibreKey firmware/host).
+librekey-ble.workspace = true
+# Host BLE central (macOS CoreBluetooth / Linux BlueZ / Windows WinRT).
+btleplug = "0.13"
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+uuid = "1"
+getrandom.workspace = true
+# FIDO HID (usage page 0xF1D0) access for authenticator management.
+hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hidapi = { version = "2.6", default-features = false, features = ["linux-static-hidraw"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+# In-process authenticator (MemoryStorage) used to test CTAP2 management flows.
+librekey-core = { workspace = true, features = ["memory-storage"] }

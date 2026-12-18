@@ -89,9 +89,17 @@ udev-install:
 build:
     cargo build --workspace
 
-# 构建 release 版产品 GUI、模拟器与 CLI
+# 构建 release 版产品 GUI、模拟器、CLI 与浏览器桥
 build-release:
-    cargo build --release -p librepass-desktop -p librepass-sim -p librepass-cli
+    cargo build --release -p librepass-desktop -p librepass-sim -p librepass-cli -p librepass-bridge
+
+# 构建 Chrome native-messaging 桥（extensions/chrome 使用）
+build-bridge:
+    cargo build --release -p librepass-bridge
+
+# 探测 LibrePass TCP 桥（默认 127.0.0.1:3210）；可加 --upstream HOST:PORT
+bridge-check *args:
+    cargo run -p librepass-bridge -- --check {{args}}
 
 # ── 代码质量 ────────────────────────────────────────────
 
@@ -107,9 +115,9 @@ check-cross: check-linux check-sim-windows
 # 注意：librepass-vault（items 子命令与桌面保险箱）使用 bundled SQLite，需要目标平台的 C 编译器；
 # 这里用 --no-default-features 跳过 items 特性以继续跨平台检查核心/通行密钥 CLI。
 check-linux:
-    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-unknown-linux-gnu --no-default-features
-    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-msvc --no-default-features
-    cargo check -p librepass-core -p librepass-cli --all-targets --target x86_64-pc-windows-gnu --no-default-features
+    cargo check -p librepass-core -p librepass-bridge -p librepass-cli --all-targets --target x86_64-unknown-linux-gnu --no-default-features
+    cargo check -p librepass-core -p librepass-bridge -p librepass-cli --all-targets --target x86_64-pc-windows-msvc --no-default-features
+    cargo check -p librepass-core -p librepass-bridge -p librepass-cli --all-targets --target x86_64-pc-windows-gnu --no-default-features
 
 # 模拟器对 windows-msvc 的类型检查；macOS 上 GPUI 需要 llvm-rc（Homebrew llvm 提供）。
 # 产品 GUI 现已依赖 librepass-vault（bundled SQLite），跨平台检查还需要目标 Windows C 工具链，
@@ -161,6 +169,10 @@ test-desktop *args:
 # 只跑条目保险箱 crate 测试（.zkv 兼容性夹具 + 存储/TOTP/口令生成）
 test-vault *args:
     cargo test -p librepass-vault "$@"
+
+# 只跑浏览器 native-messaging 桥测试（注册/登录端到端 + 错误映射 + 帧协议）
+test-bridge *args:
+    cargo test -p librepass-bridge "$@"
 
 # ── 清理 ────────────────────────────────────────────────
 

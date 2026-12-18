@@ -27,6 +27,11 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     items_vault: Option<PathBuf>,
 
+    /// LibreKey checkout used by the Hardware page (defaults to $LIBREKEY_ROOT,
+    /// then the sibling ../librekey directory)
+    #[arg(long, env = "LIBREKEY_ROOT", value_name = "PATH")]
+    librekey_root: Option<PathBuf>,
+
     /// Vault passphrase (prefer the LIBREPASS_PASSPHRASE environment variable)
     #[arg(
         long,
@@ -70,6 +75,7 @@ fn main() {
         config::items_vault_path(vault.parent().unwrap_or_else(|| std::path::Path::new(".")))
     });
     let items_passphrase = args.passphrase.clone();
+    let librekey_root = librepass_hardware::resolve_root(args.librekey_root.as_deref());
     let mut cfg = RuntimeConfig::new(&vault);
     cfg.passphrase = args.passphrase;
     cfg.onboard_pin = !args.client_pin;
@@ -96,7 +102,16 @@ fn main() {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
-        let view = cx.new(|cx| AppView::new(runtime, signal, items_vault, items_passphrase, cx));
+        let view = cx.new(|cx| {
+            AppView::new(
+                runtime,
+                signal,
+                items_vault,
+                items_passphrase,
+                librekey_root,
+                cx,
+            )
+        });
         cx.set_global(AppHandle(view.clone()));
         ui::open_main_window(&view, cx);
         cx.activate(true);

@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::scroll::ScrollableElement;
@@ -25,7 +26,9 @@ use librepass_runtime::{CredentialRow, LogLevel, Runtime, RuntimeEvent, RuntimeS
 use crate::platform::ProductPlatform;
 use crate::tray::{self, TrayCommand};
 
+mod hardware_page;
 mod vault_page;
+use hardware_page::HardwarePage;
 use vault_page::VaultPage;
 
 // ---- palette (design tokens from docs/design/product-gui.md) -----------------
@@ -134,6 +137,7 @@ pub enum Page {
     Vault,
     Activity,
     Security,
+    Hardware,
     Settings,
 }
 
@@ -145,6 +149,7 @@ impl Page {
             Page::Vault => "保险箱",
             Page::Activity => "活动记录",
             Page::Security => "安全",
+            Page::Hardware => "硬件设备",
             Page::Settings => "设置",
         }
     }
@@ -161,6 +166,8 @@ pub struct AppView {
     signal: Arc<PresenceSignal>,
     focus: FocusHandle,
     main_window: Option<AnyWindowHandle>,
+    /// Whether the product window is currently present (shared with the UI pump).
+    window_alive: Arc<AtomicBool>,
     hidden_in_tray: bool,
     tray_ready: bool,
     tray_attempted: bool,
@@ -168,6 +175,7 @@ pub struct AppView {
     tcp_addr: Option<String>,
     page: Page,
     vault: VaultPage,
+    hardware: HardwarePage,
     status: RuntimeStatus,
     selected: Option<Vec<u8>>,
     search: String,
@@ -192,6 +200,7 @@ impl AppView {
         signal: Arc<PresenceSignal>,
         items_vault_path: std::path::PathBuf,
         passphrase: Option<String>,
+        librekey_root: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
@@ -203,6 +212,7 @@ impl AppView {
             signal,
             focus,
             main_window: None,
+            window_alive: Arc::new(AtomicBool::new(false)),
             hidden_in_tray: false,
             tray_ready: false,
             tray_attempted: false,
@@ -210,6 +220,7 @@ impl AppView {
             tcp_addr,
             page: Page::Passkeys,
             vault,
+            hardware: HardwarePage::new(librekey_root),
             status: RuntimeStatus::default(),
             selected: None,
             search: String::new(),
@@ -222,7 +233,8 @@ impl AppView {
             toast: None,
         };
         view.ingest();
-        spawn_ui_pump(cx);
+        let window_alive = Arc::clone(&view.window_alive);
+        spawn_ui_pump(cx, window_alive);
         view
     }
 
@@ -266,6 +278,7 @@ impl AppView {
 
     pub fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
         self.hidden_in_tray = true;
+        self.window_alive.store(false, Ordering::Relaxed);
         cx.set_activation_policy(ActivationPolicy::Accessory);
         let main = self.main_window.take();
         cx.defer(move |cx| {
@@ -463,6 +476,10 @@ impl AppView {
             self.vault.handle_key(ev, cx);
             return;
         }
+        if self.page == Page::Hardware {
+            self.hardware.handle_key(ev, cx);
+            return;
+        }
         if self.search_focus {
             if ks.key == "escape" || ks.key == "enter" {
                 self.search_focus = false;
@@ -644,6 +661,7 @@ impl AppView {
                     .child(self.nav_item(Page::Vault, cx))
                     .child(self.nav_item(Page::Activity, cx))
                     .child(self.nav_item(Page::Security, cx))
+                    .child(self.nav_item(Page::Hardware, cx))
                     .child(self.nav_item(Page::Settings, cx)),
             )
             .child(
@@ -1754,6 +1772,7 @@ impl AppView {
             Page::Vault => self.vault.render_page(cx).into_any_element(),
             Page::Activity => self.render_activity_page().into_any_element(),
             Page::Security => self.render_security_page(cx).into_any_element(),
+            Page::Hardware => self.hardware.render_page(cx).into_any_element(),
             Page::Settings => self.render_settings_page(cx).into_any_element(),
         }
     }
@@ -1808,45 +1827,65 @@ impl Render for AppView {
 }
 
 /// Start the periodic UI pump (runtime events, prompts and tray commands).
-pub fn spawn_ui_pump(cx: &mut Context<AppView>) {
+pub fn spawn_ui_pump(cx: &mut Context<AppView>, window_alive: Arc<AtomicBool>) {
     cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor()
                 .timer(Duration::from_millis(16))
                 .await;
-            let alive = this
-                .update(cx, |view, cx| {
-                    let mut dirty = view.ingest();
-                    if view.vault.tick() {
-                        dirty = true;
-                    }
-                    let prompt = view.has_prompt();
-                    if prompt != view.prompt_active {
-                        view.prompt_active = prompt;
-                        if prompt {
-                            view.toast = None;
-                            view.show_main_window(cx);
-                        }
-                        dirty = true;
-                    }
-                    if dirty {
-                        view.refresh_tray_tooltip();
-                        cx.notify();
-                    }
-                    for command in tray::poll() {
-                        match command {
-                            TrayCommand::ShowWindow => view.show_main_window(cx),
-                            TrayCommand::Quit => cx.quit(),
-                        }
-                    }
-                })
-                .is_ok();
+            let alive = if window_alive.load(Ordering::Relaxed) {
+                // On macOS a main-queue task can be drained re-entrantly while
+                // an input event is being dispatched and the App is already
+                // mutably borrowed. `update_in` uses `try_borrow_mut`, so a
+                // tick that lands in that window is skipped and retried on the
+                // next timer instead of panicking with "RefCell already borrowed".
+                match this.update_in(cx, |view, _window, cx| view.tick_ui(cx)) {
+                    Ok(()) => true,
+                    // Busy borrow (or transiently windowless): keep running.
+                    // Only stop once the view itself has been released.
+                    Err(_) => this.upgrade().is_some(),
+                }
+            } else {
+                this.update(cx, |view, cx| view.tick_ui(cx)).is_ok()
+            };
             if !alive {
                 break;
             }
         }
     })
     .detach();
+}
+
+impl AppView {
+    fn tick_ui(&mut self, cx: &mut Context<Self>) {
+        let mut dirty = self.ingest();
+        if self.vault.tick() {
+            dirty = true;
+        }
+        let hardware_active = self.page == Page::Hardware;
+        if self.hardware.tick(hardware_active) {
+            dirty = true;
+        }
+        let prompt = self.has_prompt();
+        if prompt != self.prompt_active {
+            self.prompt_active = prompt;
+            if prompt {
+                self.toast = None;
+                self.show_main_window(cx);
+            }
+            dirty = true;
+        }
+        if dirty {
+            self.refresh_tray_tooltip();
+            cx.notify();
+        }
+        for command in tray::poll() {
+            match command {
+                TrayCommand::ShowWindow => self.show_main_window(cx),
+                TrayCommand::Quit => cx.quit(),
+            }
+        }
+    }
 }
 
 fn main_window_options(cx: &mut App) -> WindowOptions {
@@ -1876,6 +1915,11 @@ fn open_window_for(view: Entity<AppView>, cx: &mut App) {
     let opened = gpui_kit::open_window(main_window_options(cx), cx, move |window, cx| {
         window.focus(&focus, cx);
         watch_close(window, cx, &built);
+        // The window exists from this point on; the pump may switch to the
+        // non-panicking window-bound update path as soon as it can observe it.
+        built.update(cx, |view, _| {
+            view.window_alive.store(true, Ordering::Relaxed);
+        });
         built.clone()
     });
     let app = view;
@@ -1883,6 +1927,7 @@ fn open_window_for(view: Entity<AppView>, cx: &mut App) {
         Ok((handle, _)) => {
             app.update(cx, |view, cx| {
                 view.main_window = Some(handle);
+                view.window_alive.store(true, Ordering::Relaxed);
                 view.hidden_in_tray = false;
                 view.ensure_tray_installed(cx);
             });

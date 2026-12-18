@@ -7,12 +7,37 @@ Only the virtual FIDO HID transport depends on OS support:
 | OS | Virtual HID backend | Status | Recommended path |
 |----|---------------------|--------|------------------|
 | Linux | `/dev/uhid` (kernel UHID) | **Works** with the udev rule in `packaging/linux/70-librepass.rules` (or root) | `librepass run --transport hid`, `librepass-sim --hid`, Chrome / libfido2 |
-| macOS | `IOHIDUserDevice` (IOKit) | Requires Apple-issued entitlement `com.apple.developer.hid.virtual.device`; fails with an explanatory error on unsigned builds | `--transport tcp` or CLI simulation; HID with entitlement (see below) |
-| Windows | none in user mode (VHF is kernel-mode, drivers must be signed) | **Unsupported** (explicit error) | `--transport tcp` or CLI simulation |
+| macOS | `IOHIDUserDevice` (IOKit) | Requires Apple-issued entitlement `com.apple.developer.hid.virtual.device`; fails with an explanatory error on unsigned builds | Chromium extension + `librepass-bridge` (see below), `--transport tcp` or CLI simulation; HID with entitlement |
+| Windows | none in user mode (VHF is kernel-mode, drivers must be signed) | **Unsupported** (explicit error) | Chromium extension + `librepass-bridge` (see below), `--transport tcp` or CLI simulation |
 
 `librepass doctor` probes the environment (including an actual attempt to
 create the virtual HID device) and reports exactly what works on the current
 machine.
+
+## BLE central (ESP32 hardware boards)
+
+The desktop 硬件设备页 scans and connects ESP32 LibreKey boards (FIDO GATT
+service `0xFFFD`) from the host adapter through `btleplug` (`librepass-hardware::ble_host`):
+
+| OS | Backend | Pairing behaviour |
+|----|---------|-------------------|
+| macOS | CoreBluetooth | Accessing the authenticated `fidoControlPoint` / `fidoStatus` characteristics makes macOS pair on first access. Current firmware advertises `NoInputNoOutput` (Just Works): **no pairing code is needed**, the link encrypts/bonds automatically once the system pairing request is allowed. Older KeyboardOnly firmware still shows the 6-digit dialog; type that code into the board's serial console (the 配对码 field, only shown while the firmware emits a passkey prompt). The bundled `.app` must declare `NSBluetoothAlwaysUsageDescription` when packaging is added (M5); unbundled runs trigger the system Bluetooth permission prompt. |
+| Linux | BlueZ (D-Bus) | BlueZ needs a pairing agent; if subscribing/writing fails with an authentication error, pair the board once in the system Bluetooth settings (`bluetoothctl` / GNOME Settings, agent registered) and reconnect — the bonded link then encrypts automatically. Just Works needs no passkey there either. |
+| Windows | WinRT | Reading/writing authenticated characteristics on an unbonded peripheral can fail; pair `LibreKey-*` once in Windows Bluetooth settings and reconnect. Just Works needs no passkey. |
+
+Scanning uses `ScanFilter::default()` and filters locally on the `LibreKey-`
+name prefix or the `0xFFFD` service. Connects use CTAP2 over FIDO BLE `MSG`
+frames (not CTAPHID reports); `librekey-ble` supplies the shared frame
+splitter/assembler. Pairing is never driven by a host-side PIN: the host
+just waits for the encrypted link and verifies it with a FIDO `PING`; the
+serial-console passkey path only activates if the firmware explicitly asks
+for Passkey Entry.
+
+The same BLE host is reused by `librepass-bridge` (route 2): the Chrome/Edge
+extension's native-messaging host can talk CTAP2 directly to a BLE LibreKey
+board, with no TCP daemon or virtual HID needed. `librepass-bridge` defaults
+to `auto` (TCP when reachable, otherwise BLE) and keeps the BLE link open for
+the lifetime of the native-messaging process; see `extensions/chrome/README.md`.
 
 ## Linux — `/dev/uhid`
 
@@ -166,6 +191,30 @@ the virtual-HID entitlement, use:
   client speaking CTAPHID over TCP, or
 - the `register` / `login` / `verify-assertion` simulation commands to test
   relying-party (RP) backends directly with browser-shaped JSON.
+
+## Browser extension bridge (macOS / Windows / Linux, no signing)
+
+Because browsers expose no way to target a TCP CTAPHID transport from
+`navigator.credentials`, the repo ships a Manifest V3 extension
+(`extensions/chrome`) plus a native-messaging helper (`librepass-bridge`)
+that together act as a browser-side WebAuthn shim:
+
+- `page-shim.js` (MAIN world) overrides `navigator.credentials.create/get`
+  for `publicKey` requests; `content.js` stamps the real page origin;
+  `background.js` talks to `librepass-bridge`; the helper speaks CTAPHID to
+  `librepass run --transport tcp` (or the desktop app's `--tcp`) and returns
+  browser-shaped `PublicKeyCredential` JSON. RP servers verify it normally.
+- This is **not** a virtual HID device: it does not make Chrome's native
+  WebAuthn picker appear and does not cover conditional mediation (passkey
+  autofill), cross-origin iframes or workers. ES256 only.
+- Installation: build `librepass-bridge`, run `extensions/chrome/install-native-host.sh`
+  (macOS/Linux) or `.ps1` (Windows), load `extensions/chrome` unpacked, start
+  LibrePass with `--tcp 127.0.0.1:3210` (desktop) or `librepass run --transport tcp`
+  (after `librepass pin onboard` once). Full details in
+  [extensions/chrome/README.md](../extensions/chrome/README.md).
+- On macOS this avoids Apple's `com.apple.developer.hid.virtual.device`
+  entitlement; on Windows it avoids a signed VHF kernel driver. Both still
+  support `--transport tcp` for raw CTAPHID clients.
 
 ## Windows — TCP transport and VHF roadmap
 

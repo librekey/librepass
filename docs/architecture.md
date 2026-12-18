@@ -10,6 +10,9 @@ LibrePass is split into the crates below, all living in one Cargo workspace:
 | `crates/librepass-runtime` | library | generic authenticator runtime: device thread, commands/events, WebAuthn ceremonies, transports (`DevicePlatform` seam) |
 | `crates/librepass-sim` | library + binary `librepass-sim` | GPUI hardware-token simulator: virtual keypad + OLED + `SimPlatform` on top of the runtime |
 | `crates/librepass-desktop` | library + binary `librepass-desktop` | GPUI product GUI: passkey vault, items vault (保险箱) page, approval/permission modals (`ProductPlatform`), tray |
+| `crates/librepass-bridge` | library + binary `librepass-bridge` | Chrome native-messaging host: validates WebAuthn options, drives CTAPHID-over-TCP (`TcpDevice`) and returns browser-shaped credentials for `extensions/chrome` |
+| `crates/librepass-hardware` | library | ESP32 board workflow for the desktop GUI: serial console + BLE pairing log parser, firmware build/flash, FIDO HID detection and CTAP2 authenticator management (`CtapChannel`: USB HID / BLE), host BLE central (`ble_host`: scan / GATT connect / FIDO frame exchange over `0xFFFD`) |
+| `extensions/chrome` | MV3 browser extension (JS) | MAIN-world page shim for `navigator.credentials.create/get`, isolated-world origin relay, service worker native-messaging client, popup and native-host installers |
 
 The protocol layer (CTAPHID link, CTAP2 commands, CBOR, crypto, state
 serialization) is **not** duplicated here: it comes from `librekey-core` in the
@@ -338,6 +341,39 @@ Used directly from `../librekey/crates/librekey-core`:
 
 LibrePass pins no copy of the protocol: an update in `librekey-core` is picked
 up by rebuilding the workspace.
+## Browser extension bridge (`librepass-bridge` + `extensions/chrome`)
+
+WebAuthn in a browser cannot target a custom TCP transport, so the bridge
+sits between the page and the CTAPHID-over-TCP daemon:
+
+```
+page-shim.js (MAIN world)  →  content.js (isolated, real origin)  →
+background.js (service worker)  →  native messaging  →
+librepass-bridge  →  TcpDevice (CTAPHID over TCP)  →  librepass-core daemon
+```
+
+- `librepass-core::transport::tcp::TcpDevice` is the host-side CTAPHID-over-TCP
+  client (standard 64-byte reports, `INIT` + lazily allocated channel,
+  keepalive skipping). `webauthn::{register, login, login_all}` are generic
+  over the new `webauthn::Ctap2Channel` trait, implemented by `Device` and
+  `TcpDevice`.
+- `webauthn::ctap_to_attestation_object` normalizes CTAP2
+  `authenticatorMakeCredential` responses (integer keys `1/2/3`) into
+  WebAuthn attestation objects with text keys `fmt`/`authData`/`attStmt`;
+  `parse_attestation_object` accepts both, and `strip_attestation_to_none`
+  rewrites packed self-attestation to `fmt: "none"` for `attestation: "none"`.
+- `librepass-bridge` speaks Chrome native messaging (4-byte host-endian
+  length + JSON): `{id, op: "create"|"get"|"status", options}` →
+  `{id, ok, result | error: {name, message}}`. It checks the origin/RP ID
+  suffix and HTTPS/localhost, maps `userVerification`/resident-key hints,
+  enforces ES256, and maps CTAP errors to DOMException names
+  (`InvalidStateError`, `NotAllowedError`, `NotSupportedError`,
+  `SecurityError`, `TypeError`). It connects to `127.0.0.1:3210` by default
+  (override `LIBREPASS_TCP_ADDR`).
+- `extensions/chrome` pins its extension ID via `manifest.json`'s `key`; the
+  install scripts write the per-user native-host manifest for Chrome,
+  Chromium, Edge and Brave.
+
 ## `librepass-runtime`
 
 `librepass-runtime` owns everything between the core authenticator and a

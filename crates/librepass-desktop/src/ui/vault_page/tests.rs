@@ -5,8 +5,6 @@ use super::labels::*;
 use super::*;
 use librepass_vault::model::Field;
 
-use super::*;
-
 fn sample_fields() -> Vec<Field> {
     vec![
         Field {

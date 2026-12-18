@@ -54,6 +54,16 @@ All GUI front-ends share the same authenticator runtime (`librepass-runtime`).
   - `hid`: a user-space virtual FIDO HID device (usage page `0xF1D0`, 64-byte
     IN/OUT reports, VID `0x1209` / PID `0x0003`): Linux `/dev/uhid`, macOS
     `IOHIDUserDevice`, Windows via TCP fallback (see [platforms](docs/platforms.md)).
+- **Browser extension WebAuthn bridge (macOS / Windows / Linux)** — a
+  Manifest V3 extension (`extensions/chrome`) plus native-messaging helper
+  (`librepass-bridge`) intercepts `navigator.credentials.create/get` on web
+  pages and forwards the ceremony either over the TCP bridge to LibrePass or
+  **directly to a BLE LibreKey board** (route 2: scan → connect → Just Works
+  pairing without a passkey → CTAP2 over FIDO BLE `MSG` frames). Real web
+  pages complete normal WebAuthn registration / sign-in (RP server verifies
+  the JSON) without needing a virtual HID device, Apple's virtual-HID
+  entitlement or a signed Windows driver. See
+  [extensions/chrome/README.md](extensions/chrome/README.md).
 - **Offline management** — list, inspect and remove credentials, encrypt an
   existing plaintext vault, reset (wipe) the vault.
 - **Personal items vault (`items.zkv`)** — encrypted password/note/card/TOTP
@@ -62,6 +72,17 @@ All GUI front-ends share the same authenticator runtime (`librepass-runtime`).
   TOTP codes, CSPRNG password generator, JSON export/import). Exposed as the
   desktop app's 保险箱 page and the CLI's `items` subcommands; see
   [docs/design/vault-integration.md](docs/design/vault-integration.md).
+- **LibreKey hardware companion (硬件设备 page)** — host-side tooling for the
+  sibling LibreKey boards inside `librepass-desktop` (backed by the
+  `librepass-hardware` crate): the flashing engines are linked in as library
+  crates (`probe-rs` 0.32 for CH32V203 / STM32F411 / RP2040 over ST-Link /
+  WCH-Link / CMSIS-DAP / J-Link and `espflash` 4.7 for the six ESP32 RISC-V
+  variants), so no external `probe-rs` / `espflash` / `wlink` binaries are
+  needed; discovers built firmware ELFs for all nine targets in the
+  `../librekey` checkout (`dist/librekey-*` packages first, then
+  `target/<triple>/release`), flashes a selected board in-process with streamed
+  progress, lists attached USB debug probes, and tails a serial console
+  (`serialport`, USB Serial/JTAG or UART0) for bring-up.
 - **Desktop passkey simulator (`librepass-sim`)** — GPUI app (via `gpui-kit`)
   emulating the LibreKey board: 4×3 keypad, 128×64 SSD1306-style OLED, status
   LED, long-press menu, PIN entry with retries, plus a console for
@@ -75,7 +96,7 @@ All GUI front-ends share the same authenticator runtime (`librepass-runtime`).
 ## LibrePass Desktop (`librepass-desktop`)
 
 The product GUI (design: [docs/design/product-gui.md](docs/design/product-gui.md)):
-a three-column window with sidebar (概览 / 通行密钥 / 保险箱 / 活动记录 / 安全 / 设置),
+a three-column window with sidebar (概览 / 通行密钥 / 保险箱 / 活动记录 / 安全 / 硬件设备 / 设置),
 searchable passkey list, detail panel (credential ID with copy, ES256,
 resident/device-bound, credProtect, sign counter, delete with confirmation),
 status bar (vault unlocked, security-key transport, TCP bridge), activity
@@ -87,6 +108,41 @@ and template filters, item detail with masked secrets / reveal / copy (20 s
 clipboard auto-clear) / live TOTP countdown, favorite, delete confirmation,
 template picker and editor with a 20-character password generator
 (`n` new, `/` search, Tab switches inputs, Enter saves, Esc cancels).
+The 硬件设备 page is the LibreKey companion: it shows the LibreKey checkout
+path (default sibling `../librekey`, override with `--librekey-root PATH` or
+`LIBREKEY_ROOT`), the embedded flashing engines (`probe-rs` 0.32 / `espflash`
+4.7, compiled in — nothing to install) and USB debug probes currently attached,
+the nine firmware targets (CH32V203, ESP32-C2/C3/C5/C6/C61/H2, STM32F411,
+RP2040) with their built ELF size/age, a 烧录 button with live progress and
+cancel, and a scrollable serial-port picker (fixed 115200 baud, set by the
+firmware) with a line console for
+ESP32 bring-up. CH32V203 / STM32F411 / RP2040 flash through an in-process
+`probe-rs` session (download + verify + reset; WCH-Link is supported natively);
+the six ESP32 variants flash through in-process `espflash` (image built with
+the librekey partition table, verified and reset). No probe or board is
+required to open the page. A 诊断与验收 card adds chip info read over the
+debug probe (target, cores, core status, factory UID), a five-item bring-up
+checklist (artifact, flash result, USB enumeration via `nusb`, chip/serial
+evidence, manual board-function confirmation) and a one-click Markdown report.
+A 构建固件 button runs the checkout's `cargo build` in the background with
+streamed output, cancellation, auto refresh of the artifact list, and a
+构建日志 console. A sidebar 环境自检 card checks the checkout version/commit, the
+Rust toolchain (`PATH` and `~/.cargo/bin`), the four required build targets
+and the ESP32 partition table, with a copyable `rustup target add ...` fix and
+an environment section in the copied acceptance report. The 认证器管理 card
+talks CTAPHID over USB HID (`hidapi`) to LibreKey boards: it lists FIDO HID
+devices, reads GetInfo + PIN retries, sets/changes the PIN, toggles alwaysUv
+and sets the minimum PIN length (4–63, optional force-change) through
+clientPIN / PIN-UV Auth Protocol 1 and authenticatorConfig. The BLE 配对 card scans and
+connects the ESP32 FIDO BLE GATT service (`0xFFFD`) through the system
+Bluetooth adapter (`btleplug`): scan for `LibreKey-*` devices, connect,
+subscribe to `fidoStatus` and verify the encrypted link with a FIDO `PING`
+(OS pairing runs on first authenticated access; current firmware pairs with
+Just Works so no pairing code is needed, and the serial-console passkey field
+only appears for legacy KeyboardOnly firmware that prompts for a 6-digit
+code). It also tracks the 60-second BOOT
+discovery window from the serial console (auto-starting the scan) and can read
+the authenticator status (GetInfo + PIN retries) over the verified BLE link.
 Browser WebAuthn requests arrive through the virtual HID (Linux, tried by
 default) or `--tcp` and appear as centered approval / PIN-entry modals driven
 by the same `PresenceSignal`; closing the window hides it to the tray while
@@ -101,9 +157,42 @@ just desktop-fresh        # isolated temporary vault
 ```
 
 Flags: `--vault PATH`, `--items-vault PATH` (defaults to `items.zkv` next to
-the passkey vault), `--passphrase PW` (or `LIBREPASS_PASSPHRASE`),
+the passkey vault), `--librekey-root PATH` (or `LIBREKEY_ROOT`; defaults to
+`../librekey`), `--passphrase PW` (or `LIBREPASS_PASSPHRASE`),
 `--client-pin` (keep clientPIN mode instead of onboard PIN), `--tcp HOST:PORT`,
 `--hid`, `--no-hid`.
+
+## Browser extension (`extensions/chrome` + `librepass-bridge`)
+
+`extensions/chrome` is a Chrome/Edge MV3 extension that lets ordinary web
+pages use the LibrePass passkey through a local native-messaging helper. It
+is the browser test path on macOS/Windows where a browser-visible virtual
+FIDO HID device needs signing (Apple entitlement / Windows VHF driver).
+
+```sh
+cargo build --release -p librepass-bridge
+./extensions/chrome/install-native-host.sh        # macOS/Linux; .ps1 on Windows
+# Chrome -> chrome://extensions -> Developer mode -> Load unpacked -> extensions/chrome
+# Route 2 (direct BLE): press BOOT on the LibreKey board, then just use the page
+#   (bridge auto: TCP if reachable, otherwise BLE). Force BLE: librepass-bridge --ble --check
+just desktop-tcp 3210                             # or: librepass pin onboard && just daemon
+# open the extension popup -> "重新检查" should show 桥接就绪
+```
+
+The page shim overrides `navigator.credentials.create/get` for WebAuthn
+calls only, stamps the real page origin from an isolated content script,
+and forwards options through the service worker and native host. By default
+`librepass-bridge` tries the TCP bridge at `127.0.0.1:3210` and falls back to
+a BLE LibreKey board (`--ble` / `--transport ble` forces BLE,
+`--ble-name FILTER` picks a board, `--ble-scan-secs N` tunes the scan window);
+the BLE link is paired Just Works (no passkey) and kept open across requests.
+`librepass-bridge` validates origin/RP ID, builds CTAP2
+requests, handles the touch/PIN prompt in LibrePass and returns
+browser-shaped `PublicKeyCredential` JSON (`attestation: "none"` is
+returned as anonymous `fmt: "none"`; `direct` returns packed
+self-attestation). Limitations (conditional mediation / passkey autofill,
+cross-origin iframes, ES256 only) are documented in
+[extensions/chrome/README.md](extensions/chrome/README.md).
 
 ## Quick start
 

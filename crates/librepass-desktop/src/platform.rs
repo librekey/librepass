@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use librekey_core::platform::{Platform, Prompt, UserEvent};
+use librekey_core::platform::{Prompt, Rng, UiPlatform, UserEvent};
 use librepass_core::platform::{DesktopPlatform, PresenceMode, PresenceSignal};
 use librepass_runtime::DevicePlatform;
 
@@ -39,11 +39,13 @@ impl ProductPlatform {
     }
 }
 
-impl Platform for ProductPlatform {
+impl Rng for ProductPlatform {
     fn fill_random(&mut self, out: &mut [u8]) {
         self.inner.fill_random(out);
     }
+}
 
+impl UiPlatform for ProductPlatform {
     fn set_prompt(&mut self, prompt: Prompt<'_>) {
         self.inner.set_prompt(prompt);
     }

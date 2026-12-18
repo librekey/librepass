@@ -17,7 +17,22 @@ use librekey_core::platform::Platform;
 use crate::b64url_encode;
 use crate::cbor::Value;
 use crate::device::Device;
-use crate::error::Error;
+use crate::error::{DeviceError, Error};
+
+/// Minimal CTAP2 command channel used by the WebAuthn ceremonies.
+///
+/// Implemented by [`Device`] (in-process authenticator) and by the
+/// CTAPHID-over-TCP client, so the same ceremony code can drive either a
+/// local device or a remote `librepass run --transport tcp` daemon.
+pub trait Ctap2Channel {
+    fn ctap2(&mut self, cmd: u8, params: &[u8]) -> Result<Vec<u8>, DeviceError>;
+}
+
+impl<P: Platform> Ctap2Channel for Device<P> {
+    fn ctap2(&mut self, cmd: u8, params: &[u8]) -> Result<Vec<u8>, DeviceError> {
+        Device::ctap2(self, cmd, params)
+    }
+}
 
 /// CTAP2 inbound message budget (`librekey-core` `MAX_MSG`).
 const MAX_REQUEST_CBOR: usize = 1024;
@@ -151,8 +166,8 @@ impl Registration {
 }
 
 /// Simulate `navigator.credentials.create()` against the authenticator.
-pub fn register<P: Platform>(
-    device: &mut Device<P>,
+pub fn register<C: Ctap2Channel + ?Sized>(
+    device: &mut C,
     opts: &RegistrationOptions,
 ) -> Result<Registration, Error> {
     if opts.user_id.is_empty() || opts.user_id.len() > 64 {
@@ -242,11 +257,12 @@ pub fn register<P: Platform>(
 
     let resp = device.ctap2(CMD_MAKE_CREDENTIAL, &params)?;
     let parsed = parse_attestation_object(&resp)?;
+    let attestation_object = ctap_to_attestation_object(&resp)?;
 
     Ok(Registration {
         credential_id: parsed.credential_id,
         client_data_json,
-        attestation_object: resp,
+        attestation_object,
         authenticator_data: parsed.authenticator_data,
         public_key_cose: parsed.cose_key,
         sign_count: parsed.sign_count,
@@ -324,8 +340,8 @@ impl Assertion {
 
 /// Simulate `navigator.credentials.get()` against the authenticator and
 /// return the first assertion.
-pub fn login<P: Platform>(
-    device: &mut Device<P>,
+pub fn login<C: Ctap2Channel + ?Sized>(
+    device: &mut C,
     opts: &AssertionOptions,
 ) -> Result<Assertion, Error> {
     let (first, _) = perform_get_assertion(device, opts)?;
@@ -338,8 +354,8 @@ pub fn login<P: Platform>(
 /// A discoverable login that matches several passkeys for the RP returns every
 /// assertion (each signed, each with its own incremented signature counter), so
 /// the relying party can offer an account chooser.
-pub fn login_all<P: Platform>(
-    device: &mut Device<P>,
+pub fn login_all<C: Ctap2Channel + ?Sized>(
+    device: &mut C,
     opts: &AssertionOptions,
 ) -> Result<Vec<Assertion>, Error> {
     let (first, client_data_json) = perform_get_assertion(device, opts)?;
@@ -354,8 +370,8 @@ pub fn login_all<P: Platform>(
     Ok(out)
 }
 
-fn perform_get_assertion<P: Platform>(
-    device: &mut Device<P>,
+fn perform_get_assertion<C: Ctap2Channel + ?Sized>(
+    device: &mut C,
     opts: &AssertionOptions,
 ) -> Result<(Assertion, Vec<u8>), Error> {
     let challenge = if opts.challenge.is_empty() {
@@ -490,20 +506,60 @@ pub struct ParsedAttestation {
     pub y: [u8; 32],
 }
 
-/// Parse a WebAuthn attestation object / CTAP2 makeCredential response.
+/// Look up an attestation-object field by its WebAuthn text key
+/// (`fmt`/`authData`/`attStmt`), falling back to the CTAP2 integer key
+/// (`1`/`2`/`3`) used by raw `authenticatorMakeCredential` responses.
+fn attestation_field<'a>(value: &'a Value, text: &str, integer: i64) -> Option<&'a Value> {
+    value.get_text(text).or_else(|| value.get(integer))
+}
+
+/// Convert a raw CTAP2 `authenticatorMakeCredential` response
+/// (`{1: fmt, 2: authData, 3: attStmt}`) into a WebAuthn attestation object
+/// (`{"fmt": ..., "authData": ..., "attStmt": ...}`) suitable for `navigator.
+/// credentials.create()` JSON and RP verification libraries.
+pub fn ctap_to_attestation_object(response: &[u8]) -> Result<Vec<u8>, Error> {
+    let v = Value::parse(response)
+        .map_err(|e| Error::Protocol(format!("invalid makeCredential response: {e:?}")))?;
+    let fmt = attestation_field(&v, "fmt", 1)
+        .and_then(Value::as_text)
+        .ok_or_else(|| Error::Protocol("attestation object missing fmt".into()))?;
+    let auth_data = attestation_field(&v, "authData", 2)
+        .and_then(Value::as_bytes)
+        .ok_or_else(|| Error::Protocol("attestation object missing authData".into()))?;
+    let att_stmt = attestation_field(&v, "attStmt", 3)
+        .ok_or_else(|| Error::Protocol("attestation object missing attStmt".into()))?;
+
+    let mut buf = vec![0u8; response.len() + 128];
+    let mut w = Writer::new(&mut buf);
+    let encode: Result<(), librekey_core::cbor::Error> = (|| {
+        w.map(3)?;
+        w.text("fmt")?;
+        w.text(fmt)?;
+        w.text("authData")?;
+        w.bytes(auth_data)?;
+        w.text("attStmt")?;
+        att_stmt.write_cbor(&mut w)?;
+        Ok(())
+    })();
+    encode.map_err(|e| Error::Protocol(format!("CBOR encode failed: {e:?}")))?;
+    let len = w.len();
+    buf.truncate(len);
+    Ok(buf)
+}
+
+/// Parse a WebAuthn attestation object (text keys) or a raw CTAP2
+/// `makeCredential` response (integer keys).
 pub fn parse_attestation_object(attestation_object: &[u8]) -> Result<ParsedAttestation, Error> {
     let v = Value::parse(attestation_object)
         .map_err(|e| Error::Protocol(format!("invalid attestation object: {e:?}")))?;
-    let fmt = v
-        .get(1)
+    let fmt = attestation_field(&v, "fmt", 1)
         .and_then(Value::as_text)
         .ok_or_else(|| Error::Protocol("attestation object missing fmt".into()))?
         .to_string();
-    let auth_data = v
-        .get(2)
+    let auth_data = attestation_field(&v, "authData", 2)
         .and_then(Value::as_bytes)
         .ok_or_else(|| Error::Protocol("attestation object missing authData".into()))?;
-    if v.get(3).is_none() {
+    if attestation_field(&v, "attStmt", 3).is_none() {
         return Err(Error::Protocol("attestation object missing attStmt".into()));
     }
     parse_attestation_auth_data(&fmt, auth_data)
@@ -615,13 +671,13 @@ fn check_client_data(
     if cd.cross_origin {
         return Err(Error::Protocol("clientDataJSON crossOrigin is true".into()));
     }
-    if let Some(origin) = origin {
-        if cd.origin != origin {
-            return Err(Error::Protocol(format!(
-                "clientDataJSON origin mismatch: got {:?}, expected {origin:?}",
-                cd.origin
-            )));
-        }
+    if let Some(origin) = origin
+        && cd.origin != origin
+    {
+        return Err(Error::Protocol(format!(
+            "clientDataJSON origin mismatch: got {:?}, expected {origin:?}",
+            cd.origin
+        )));
     }
     if let Some(challenge) = challenge {
         let expected = b64url_encode(challenge);
@@ -894,4 +950,33 @@ pub fn verify_registration(
         origin: cd.origin,
         challenge: cd.challenge,
     })
+}
+
+/// Rewrite a packed self-attestation object as an anonymous `none`
+/// attestation (`fmt: "none"`, empty `attStmt`), keeping `authData` verbatim.
+///
+/// Browsers return this shape when the RP asked for `attestation: "none"`;
+/// some RP libraries reject a `packed` object in that case.
+pub fn strip_attestation_to_none(attestation_object: &[u8]) -> Result<Vec<u8>, Error> {
+    let v = Value::parse(attestation_object)
+        .map_err(|e| Error::Protocol(format!("invalid attestation object: {e:?}")))?;
+    let auth_data = attestation_field(&v, "authData", 2)
+        .and_then(Value::as_bytes)
+        .ok_or_else(|| Error::Protocol("attestation object missing authData".into()))?;
+    let mut buf = vec![0u8; auth_data.len() + 64];
+    let mut w = Writer::new(&mut buf);
+    let res: Result<(), librekey_core::cbor::Error> = (|| {
+        w.map(3)?;
+        w.text("fmt")?;
+        w.text("none")?;
+        w.text("authData")?;
+        w.bytes(auth_data)?;
+        w.text("attStmt")?;
+        w.map(0)?;
+        Ok(())
+    })();
+    res.map_err(|e| Error::Protocol(format!("CBOR encode failed: {e:?}")))?;
+    let n = w.len();
+    buf.truncate(n);
+    Ok(buf)
 }

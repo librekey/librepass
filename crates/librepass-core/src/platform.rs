@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use librekey_core::platform::{
-    Operation, PinBuffer, PinInput, PinPurpose, Platform, Prompt, UserEvent,
+    Operation, PinBuffer, PinInput, PinPurpose, Prompt, Rng, UiPlatform, UserEvent,
 };
 
 /// Onboard PIN prompt currently shown by the authenticator.
@@ -229,7 +229,7 @@ fn describe_touch(operation: Operation, rp_id: Option<&str>, user_name: Option<&
     }
 }
 
-impl Platform for DesktopPlatform {
+impl Rng for DesktopPlatform {
     fn fill_random(&mut self, out: &mut [u8]) {
         if getrandom::fill(out).is_err() {
             // getrandom only fails when the OS entropy source is unavailable;
@@ -237,7 +237,9 @@ impl Platform for DesktopPlatform {
             panic!("librepass: operating system random number generator failed");
         }
     }
+}
 
+impl UiPlatform for DesktopPlatform {
     fn set_prompt(&mut self, prompt: Prompt<'_>) {
         match prompt {
             Prompt::None => {

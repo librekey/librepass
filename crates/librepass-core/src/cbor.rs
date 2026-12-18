@@ -3,7 +3,7 @@
 //! Built on the reader from `librekey-core`; mirrors the helper the LibreKey
 //! host simulator uses for its own tests.
 
-use librekey_core::cbor::{Error as CborError, Len, Reader};
+use librekey_core::cbor::{Error as CborError, Len, Reader, Writer};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -162,6 +162,34 @@ impl Value {
         match self {
             Value::Array(a) => Some(a),
             _ => None,
+        }
+    }
+}
+impl Value {
+    /// Encode this value tree as CBOR (definite-length maps/arrays).
+    pub fn write_cbor(&self, w: &mut Writer<'_>) -> Result<(), CborError> {
+        match self {
+            Value::Uint(v) => w.uint(*v),
+            Value::Int(v) => w.int(*v),
+            Value::Bytes(bytes) => w.bytes(bytes),
+            Value::Text(text) => w.text(text),
+            Value::Array(items) => {
+                w.array(items.len())?;
+                for item in items {
+                    item.write_cbor(w)?;
+                }
+                Ok(())
+            }
+            Value::Map(items) => {
+                w.map(items.len())?;
+                for (key, value) in items {
+                    key.write_cbor(w)?;
+                    value.write_cbor(w)?;
+                }
+                Ok(())
+            }
+            Value::Bool(value) => w.bool(*value),
+            Value::Null => w.null(),
         }
     }
 }

@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use librekey_core::error::CtapError;
 use librekey_core::platform::{
-    Operation, PinBuffer, PinInput, PinPurpose, Platform, Prompt, TransportId, UserEvent,
+    Operation, PinBuffer, PinInput, PinPurpose, Prompt, Rng, TransportId, UiPlatform, UserEvent,
 };
 use librekey_core::ui::{self, LedMode, UiProfile, UiView};
 use librepass_runtime::{DevicePlatform, HostEvent, LogLevel};
@@ -660,13 +660,15 @@ impl SimPlatform {
     }
 }
 
-impl Platform for SimPlatform {
+impl Rng for SimPlatform {
     fn fill_random(&mut self, out: &mut [u8]) {
         if getrandom::fill(out).is_err() {
             panic!("librepass-sim: operating system random number generator failed");
         }
     }
+}
 
+impl UiPlatform for SimPlatform {
     fn set_prompt(&mut self, prompt: Prompt<'_>) {
         self.set_prompt_impl(prompt);
     }

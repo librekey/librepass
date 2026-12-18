@@ -693,18 +693,42 @@ impl<P: DevicePlatform + Send + 'static> Runtime<P> {
     /// The vault is opened (and decrypted) synchronously so passphrase
     /// errors surface before any window is shown.
     pub fn spawn(cfg: RuntimeConfig, platform: P) -> Result<Self, Error> {
-        let storage = FileStorage::open(&cfg.vault_path, cfg.passphrase.as_deref())?;
+        let mut storage = FileStorage::open(&cfg.vault_path, cfg.passphrase.as_deref())?;
+        let legacy_reset = storage.reset_legacy_snapshot().unwrap_or(false);
         let mut device = Device::from_storage(storage, platform);
+        let mut onboard_warning: Option<String> = None;
         if cfg.onboard_pin && !device.engine().state().uv_internal() {
-            device
-                .engine_mut()
-                .set_uv_mode(true)
-                .map_err(|e| Error::Protocol(format!("cannot enable onboard PIN mode: {e:?}")))?;
+            match device.engine_mut().set_uv_mode(true) {
+                Ok(()) => {}
+                Err(e) if device.engine().is_state_corrupt() => {
+                    // A genuinely damaged snapshot must not prevent the app
+                    // from starting; report it and stay in clientPIN mode so
+                    // the authenticator reset flow remains reachable.
+                    onboard_warning = Some(format!(
+                        "认证器持久化状态损坏，无法启用 onboard PIN 模式（{e:?}）；请重置认证器或删除 vault.dat"
+                    ));
+                }
+                Err(e) => {
+                    return Err(Error::Protocol(format!(
+                        "cannot enable onboard PIN mode: {e:?}"
+                    )));
+                }
+            }
         }
         let device = Arc::new(Mutex::new(device));
 
         let (cmd_tx, cmd_rx) = channel();
         let (events_tx, events_rx) = channel();
+        if legacy_reset {
+            let _ = events_tx.send(RuntimeEvent::Log(
+                LogLevel::Err,
+                "检测到旧版认证器状态快照，已按固件策略重置为全新状态（原凭据需重新注册）"
+                    .to_string(),
+            ));
+        }
+        if let Some(warning) = onboard_warning {
+            let _ = events_tx.send(RuntimeEvent::Log(LogLevel::Err, warning));
+        }
 
         // Initial status snapshot for the UI.
         {
@@ -927,6 +951,53 @@ mod tests {
         let (px, py) = webauthn::parse_cose_es256_key(&cose).unwrap();
         assert_eq!(px, x);
         assert_eq!(py, y);
+    }
+
+    /// Minimal headless platform for `Runtime::spawn` tests.
+    struct TestPlatform;
+
+    impl librekey_core::platform::Rng for TestPlatform {
+        fn fill_random(&mut self, out: &mut [u8]) {
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = b.wrapping_add((i as u8).wrapping_mul(31).wrapping_add(17));
+            }
+        }
+    }
+
+    impl librekey_core::platform::UiPlatform for TestPlatform {
+        fn set_prompt(&mut self, _prompt: librekey_core::platform::Prompt<'_>) {}
+        fn poll_user(&mut self) -> librekey_core::platform::UserEvent {
+            librekey_core::platform::UserEvent::None
+        }
+    }
+
+    impl DevicePlatform for TestPlatform {}
+
+    #[test]
+    fn legacy_vault_snapshot_is_reset_instead_of_fatal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("vault.dat");
+        // Plaintext LPRV container carrying an older LKS4 snapshot.
+        let mut file = vec![0u8; 40];
+        file[0..4].copy_from_slice(b"LPRV");
+        file[4] = 1;
+        file.extend_from_slice(b"LKS4");
+        file.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&path, &file).unwrap();
+
+        let mut cfg = RuntimeConfig::new(&path);
+        cfg.onboard_pin = true;
+        let runtime =
+            Runtime::spawn(cfg, TestPlatform).expect("legacy state must be reset, not fatal");
+        // The fresh snapshot committed by enabling onboard PIN mode uses the
+        // current magic.
+        let raw = std::fs::read(&path).unwrap();
+        assert!(
+            raw.windows(4)
+                .any(|w| w == librekey_core::state::STATE_MAGIC),
+            "vault should hold a fresh LKS5 snapshot"
+        );
+        drop(runtime);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use librekey_core::crypto::hmac_sha256;
 use librekey_core::error::StorageError;
-use librekey_core::state::MAX_STATE_LEN;
+use librekey_core::state::{MAX_STATE_LEN, STATE_MAGIC};
 use librekey_core::storage::{PAGE_SIZE, Storage};
 use zeroize::Zeroize;
 
@@ -92,7 +92,10 @@ fn parse_header(data: &[u8]) -> Result<(u8, u32, [u8; SALT_LEN], [u8; NONCE_LEN]
         return Err(VaultError::Format("bad magic".into()));
     }
     if data[4] != VERSION {
-        return Err(VaultError::Format(format!("unsupported version {}", data[4])));
+        return Err(VaultError::Format(format!(
+            "unsupported version {}",
+            data[4]
+        )));
     }
     let flags = data[5];
     if flags & !FLAG_ENCRYPTED != 0 {
@@ -179,7 +182,13 @@ impl FileStorage {
                 let cipher = Aes256Gcm::new_from_slice(&key)
                     .map_err(|_| VaultError::Format("invalid key".into()))?;
                 let plaintext = cipher
-                    .decrypt(Nonce::from_slice(&nonce), Payload { msg: body, aad: &data[..HEADER_LEN] })
+                    .decrypt(
+                        Nonce::from_slice(&nonce),
+                        Payload {
+                            msg: body,
+                            aad: &data[..HEADER_LEN],
+                        },
+                    )
                     .map_err(|_| VaultError::DecryptFailed)?;
                 return Ok(Self {
                     path,
@@ -208,10 +217,7 @@ impl FileStorage {
         // Brand new vault.
         let mut salt = [0u8; SALT_LEN];
         random_bytes(&mut salt)?;
-        let key = match passphrase {
-            Some(p) => Some(pbkdf2_hmac_sha256(p.as_bytes(), &salt, iterations)),
-            None => None,
-        };
+        let key = passphrase.map(|p| pbkdf2_hmac_sha256(p.as_bytes(), &salt, iterations));
         Ok(Self {
             path,
             key,
@@ -224,6 +230,39 @@ impl FileStorage {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// True when the decrypted snapshot was written by an older
+    /// `librekey-core` state layout (magic `LKS<n>` other than the linked
+    /// [`STATE_MAGIC`]). `librekey-core` bumps the magic on every layout
+    /// change and treats older snapshots as unreadable, which otherwise
+    /// leaves the runtime in the locked "state corrupt" state.
+    pub fn has_legacy_snapshot(&self) -> bool {
+        let bytes = &self.committed;
+        if bytes.len() < 4 || &bytes[..3] != b"LKS" || !bytes[3].is_ascii_digit() {
+            return false;
+        }
+        let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        magic != STATE_MAGIC
+    }
+
+    /// Apply the firmware's "format bump wipes old state" policy on the host:
+    /// discard an incompatible legacy snapshot and persist an empty snapshot
+    /// using the same encryption settings (passphrase/key/salt untouched), so
+    /// the next engine commit writes a fresh snapshot in the current layout.
+    /// Returns `Ok(true)` when a legacy snapshot was reset.
+    pub fn reset_legacy_snapshot(&mut self) -> Result<bool, VaultError> {
+        if !self.has_legacy_snapshot() {
+            return Ok(false);
+        }
+        self.committed.zeroize();
+        self.committed.clear();
+        if let Some(pending) = self.pending.as_mut() {
+            pending.zeroize();
+        }
+        self.pending = None;
+        self.write_vault(&[])?;
+        Ok(true)
     }
 
     /// True when the vault is (or will be) encrypted at rest.
@@ -244,7 +283,11 @@ impl FileStorage {
         let mut salt = [0u8; SALT_LEN];
         random_bytes(&mut salt)?;
         self.salt = salt;
-        self.key = Some(pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, self.iterations));
+        self.key = Some(pbkdf2_hmac_sha256(
+            passphrase.as_bytes(),
+            &salt,
+            self.iterations,
+        ));
         self.write_vault(&self.committed.clone())
     }
 
@@ -271,7 +314,10 @@ impl FileStorage {
             cipher
                 .encrypt(
                     Nonce::from_slice(&nonce),
-                    Payload { msg: snapshot, aad: &header },
+                    Payload {
+                        msg: snapshot,
+                        aad: &header,
+                    },
                 )
                 .map_err(|_| VaultError::Format("encryption failed".into()))?
         } else {
@@ -362,7 +408,9 @@ impl Storage for FileStorage {
             // Keep the previously committed snapshot intact on failure.
             return Err(match e {
                 VaultError::TooLarge { .. } => StorageError::Full,
-                VaultError::Io(_) | VaultError::Random(_) | VaultError::Format(_) => StorageError::Io,
+                VaultError::Io(_) | VaultError::Random(_) | VaultError::Format(_) => {
+                    StorageError::Io
+                }
                 _ => StorageError::Io,
             });
         }

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LibrePass WebAuthn Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main>
+      <h1>LibrePass WebAuthn</h1>
+      <p class="subtitle">浏览器注册 / 登录请求通过本机 TCP 桥转发到 LibrePass。</p>
+      <section class="status-card">
+        <span id="dot" class="dot checking"></span>
+        <div class="status-text">
+          <strong id="status-title">正在检查桥接…</strong>
+          <span id="status-detail">连接 LibrePass native bridge</span>
+        </div>
+      </section>
+      <button id="refresh" type="button">重新检查</button>
+      <section class="hint">
+        <p>使用前请保持：</p>
+        <ol>
+          <li>LibrePass 已启动 TCP 桥：<code>librepass run --transport tcp --listen 127.0.0.1:3210</code> 或桌面端 <code>--tcp 127.0.0.1:3210</code></li>
+          <li>本扩展已通过 <code>install-native-host.sh</code>（或 <code>.ps1</code>）安装 native host</li>
+        </ol>
+        <p class="mono" id="ext-id"></p>
+      </section>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

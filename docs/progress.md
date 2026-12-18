@@ -5,7 +5,8 @@
 > 架构细节见 [architecture.md](architecture.md)，平台差异见 [platforms.md](platforms.md)。
 
 当前版本：`0.1.0`（workspace：`librepass-core` / `librepass-cli` /
-`librepass-runtime` / `librepass-sim` / `librepass-desktop`）。
+`librepass-runtime` / `librepass-sim` / `librepass-desktop` /
+`librepass-hardware`）。
 
 ## 进度总览
 
@@ -189,3 +190,342 @@ Windows 无虚拟 HID；macOS 虚拟 HID 需 Apple entitlement；托盘与弹窗
   `ui/vault_page/{mod,labels,tests}.rs` + `render/{mod,detail,modals,editor}.rs`，
   按“状态/按键逻辑、标签与筛选、渲染子视图”分层，不改变行为。
 - **测试**：`cargo test --workspace` 全通过；`just fmt` 已执行。
+
+## M2.3 浏览器扩展 + native bridge（2026-12-17）
+
+- **`librepass-core`**：
+  - 新增 `transport::tcp::TcpDevice`（CTAPHID-over-TCP 客户端：标准 64 字节帧、
+    INIT/通道分配、keepalive 跳过、响应重组、`get_info`），实现新的
+    `webauthn::Ctap2Channel` trait；`webauthn::{register, login, login_all}`
+    改为对 `Ctap2Channel` 泛型（`Device` 与 `TcpDevice` 共用同一套仪式代码）。
+  - 修复 `attestationObject` 格式：`register` 现在把 CTAP2 makeCredential 响应
+    （整数键 1/2/3）转换为 WebAuthn 文本键 `fmt`/`authData`/`attStmt`
+    （`ctap_to_attestation_object`）；`parse_attestation_object` 同时兼容两种键，
+    `strip_attestation_to_none` 支持文本键；`cbor::Value::write_cbor` 增加 CBOR 编码。
+- **新 crate `crates/librepass-bridge`**（`librepass-bridge` 二进制 + 库）：
+  - Chrome native messaging（4 字节本机字节序长度 + JSON）宿主；`Bridge::handle`
+    支持 `create` / `get` / `status`，校验 origin（HTTPS 或 localhost）与 rpId
+    后缀、challenge、ES256、userId，映射 `userVerification`/residentKey；
+    CTAP 错误映射为 `InvalidStateError` / `NotAllowedError` / `NotSupportedError` /
+    `SecurityError` / `TypeError`；`attestation: none/indirect` 返回匿名 `none`，
+    `direct` 返回 packed 自证；默认上游 `127.0.0.1:3210`（`LIBREPASS_TCP_ADDR` 可覆盖），
+    `--check` 可直接探测上游。
+- **`extensions/chrome`**（MV3 扩展，固定扩展 ID `fohgmgfafmljgljflabfglmjihfkedbc`）：
+  - `page-shim.js`（MAIN world）：仅拦截 `publicKey` 的
+    `navigator.credentials.create/get`，序列化 options，构造
+    `PublicKeyCredential` / `AuthenticatorAttestationResponse` /
+    `AuthenticatorAssertionResponse`（含 `toJSON`、`getTransports` 等），其他凭据类型
+    回退原生；`isConditionalMediationAvailable()` 返回 false。
+  - `content.js`（隔离世界）：用真实 `location.origin` 覆盖 options.origin；
+    `background.js`：native messaging 端口复用、并发请求 ID 重映射、断连清理；
+    `popup.html/js/css`：显示桥接状态与上游地址。
+  - 安装脚本 `install-native-host.sh`（macOS/Linux，检测 Chrome/Chromium/Edge/Brave）
+    与 `install-native-host.ps1`（Windows，写 manifest 与注册表），README 说明完整流程。
+- **测试**：`cargo test -p librepass-bridge` 6 个端到端测试（注册→验签、allowList 与
+  discoverable 登录、`InvalidStateError`、`direct` packed、选项校验、native 帧往返）；
+  `node extensions/chrome/tests/shim_smoke.mjs` 通过；`cargo test --workspace` 全通过。
+- **文档**：新增 `extensions/chrome/README.md`；更新 README、platforms（浏览器扩展桥
+  为 macOS/Windows 免签名路径）、architecture、progress；`justfile` 增加
+  `build-bridge` / `test-bridge`，`build-release` 含 `librepass-bridge`，`check-linux`
+  一并检查 bridge。
+
+## M2.4 LibreKey 硬件设备页（上位机，2026-12-17）
+
+- **新 crate `crates/librepass-hardware`**（无 UI 依赖，22 项单测）：
+  - `catalog`：9 款固件目标（CH32V203、ESP32-C2/C3/C5/C6/C61/H2、STM32F411、RP2040）的
+    显示名、传输/板载 UI、Cargo 包名、ELF 文件名、target triple、librekey `just` 构建配方
+    与烧录方式（`ProbeRs { chip, wlink_fallback }` / `EspFlash { chip, partition_table }`）。
+  - `tools`：在 `PATH` 中探测 `probe-rs` / `espflash` / `wlink`（Unix 校验可执行位、
+    Windows 支持 `PATHEXT`），未安装时给出对应的 `cargo install` 命令。
+  - `artifacts`：在 librekey 工程中定位固件 ELF——优先最新 `dist/librekey-*/`，
+    其次 `target/<triple>/release/`、`target/release/`；`resolve_root` 依次取
+    `--librekey-root`、`LIBREKEY_ROOT`、`../librekey`。
+  - `flash`：按板卡构建烧录步骤（probe-rs download+reset、CH32V203 缺 probe-rs 回退
+    `wlink flash`、espflash 带分区表与可选 `--port`），后台线程顺序执行并逐行转发
+    stdout/stderr（按 `\n`/`\r` 切分，适合进度条输出），支持取消/杀进程与退出码报告。
+  - `serial`：基于 `serialport`（关闭默认 libudev 特性）枚举串口（USB 优先，标签含
+    VID:PID/产品名），按 100 ms 超时轮询读取并按行输出，支持停止与错误上报。
+- **`librepass-desktop`“硬件设备”页**（侧边栏位于“安全”和“设置”之间）：
+  工程与工具卡片（刷新）、9 款固件目标卡片（产物路径/大小/时间、缺失时显示构建配方、
+  工具 pill、烧录按钮/烧录中态）、烧录日志控制台（状态/取消/清空，按行着色）、
+  串口监视卡片（当时为端口与波特率选择）。ESP32 烧录前自动停止
+  占用该串口的监视；接入现有 16 ms UI pump（排空后台通道、每 2.5 s 刷新硬件状态、
+  4 s 自动收起提示）。CLI 新增 `--librekey-root PATH`（env `LIBREKEY_ROOT`）。
+- **测试**：`cargo test --workspace` 全通过（`librepass-hardware` 22 项、桌面 15+2 项，
+  含模拟 `probe-rs`/`espflash` 的真实子进程流式输出与失败退出码测试）；`cargo build -p
+  librepass-desktop` 通过，`--help` 显示新参数。GUI 与真实板卡烧录由用户手动验收。
+- **文档**：README（特性、硬件设备页说明、CLI 参数）、`docs/design/product-gui.md`
+  （导航树 + 5.8 硬件设备）、本进度记录。
+
+### M2.4.1 烧录引擎改为 crate 内嵌（同日）
+
+把 M2.4 的“外部 CLI 子进程”方案替换为进程内库依赖，用户机器无需安装任何烧录工具：
+
+- **`librepass-hardware` 依赖**：`probe-rs = "0.32"`（`default-features = false,
+  features = ["builtin-targets", "builtin-formats"]`，纯 Rust `nusb` 驱动 USB，
+  内置 WCH-Link / ST-Link / CMSIS-DAP / J-Link 与 CH32V203RBT6 / STM32F411CEUx /
+  RP2040 目标）、`espflash = "4.7"`（`default-features = false, features =
+  ["serialport"]`）。不再依赖 `wlink`（probe-rs 已原生支持 WCH-Link）。
+- **`tools`**：改为 `embedded_engines()`（内置引擎名/版本/能力）与
+  `list_debug_probes()`（用 probe-rs 的 `Lister` 枚举 USB 调试探针，只枚举不打开）。
+  旧的 `PATH` 探测、`ToolSet`、`install_hint` 全部移除。
+- **`flash`**：`FlashMethod::ProbeRs { chip }`（去掉 `wlink_fallback`）走
+  `Session::auto_attach(chip)` → `download_file_with_options`（ELF loader，校验开启，
+  `FlashProgress` 映射为 回填/擦除/写入/校验 中文进度行，250 ms 节流）→ `core(0).reset()`；
+  `EspFlash { chip, partition_table }` 走 `serialport::open_native` → `Connection::new`
+  → `Flasher::connect` → `IdfBootloaderFormat::new`（带 librekey 分区表）→
+  `load_image_to_flash`（`ProgressCallbacks` 按 ~10% 转发 → 校验 → 自动复位）。
+  `validate()` 预先检查 ELF、分区表与 ESP32 所需串口；事件流仍为 `Step/Line/Finished`，
+  取消为协作式（库调用不可中断，仅在阶段间生效）。espflash 路径把 `UsbPortInfo` 补上
+  了 `interface: None`（由 espflash 的 serialport 特性集启用）。
+- **桌面“硬件设备”页**：卡片改为“工程与引擎”——显示内置引擎 pill 与能力说明、
+  USB 调试探针列表；板卡行的引擎 pill 固定为 `probe-rs（内置）` / `espflash（内置）`，
+  不可烧录的原因只剩“固件未构建”和“ESP32 未选串口”；烧录日志首行显示内置引擎与产物路径。
+- **测试**：`librepass-hardware` 18 项单测（新增 ESP 芯片映射、`validate` 缺 ELF/分区表/
+  串口用例、进度标签、探针枚举不 panic；移除子进程模拟测试）；`cargo test --workspace`
+  全通过，`cargo check --workspace --all-targets` 通过。
+
+### M2.4.2 硬件设备页 UI/UX 全面重做（同日）
+
+原页面是单列卡片堆叠、9 行同质文字加小按钮，层级与反馈都很弱。重做为主从分栏
+（IDE 风格，无新增依赖）：
+
+- **结构**：顶部标题 + 说明 + 刷新；左栏 340px 独立滚动（状态概览 2×2 指标卡、
+  固件目标列表、工程与工具链），右栏独立滚动（串口监视 → 板卡详情 → 烧录日志；
+  串口信息与端口选择放在右栏顶部，进入页面即可见）。
+- **选中模型**：`HardwarePage` 新增 `selected: Option<BoardId>`（默认优先选已构建
+  固件的板卡）；目标行整行可点、悬停与选中高亮，带状态圆点与状态词（就绪 / 未构建 /
+  烧录中 / 已烧录）。
+- **板卡详情**：大标题 + 家族/状态 pill + 主 CTA（烧录固件 / 重新烧录 / 烧录中…，
+  禁用态填充灰）+ 条件显示的取消按钮；ESP32 显示当前串口或“需要先选择串口”；
+  四格元信息（烧录引擎 / 目标芯片 / Rust 目标 / 固件包）；固件产物块（路径、大小、
+  构建时间或构建配方）。
+- **烧录进度**：从 `FlashEvent` 解析步骤与百分比（`parse_percent` 纯函数）并累计
+  已用时；详情卡内显示细进度条（`relative()` 自适应宽度）、步骤 x/y、百分比与
+  成功/失败着色；完成态记录 `last_flashed` 供行与按钮反馈。
+- **视觉统一**：Tone 枚举统一 pill 配色；面板标题加 3px 强调条；日志/串口状态点 +
+  文案；空控制台居中提示；所有改动集中在 `ui/hardware_page/mod.rs`，4 项页面单测 + 全部
+  桌面测试通过，`cargo build -p librepass-desktop` 通过。GUI 由用户手动验收。
+- **串口区调整**（第二轮反馈）：串口监视固定在右栏最上方；串口设备改为列出全部端口的
+  可滚动单选列表（最大高 132px，USB 端口带 pill，超过 4 个提示可滚动）；移除波特率
+  选择，固定 115200（由 librekey 固件决定），界面标注“由固件固定”。
+
+### M2.4.3 上位机能力优化（同日）
+
+- **串口控制台增强**：进入串口日志的每行加相对连接时刻的时间戳（`mm:ss`）并剥离
+  ANSI 转义序列（`strip_ansi` / `format_offset` 纯函数 + 单测）；日志上限 400 → 2000 行，
+  标题栏显示行数；新增“暂停/继续”（暂停时后台会话保留、恢复后追平）、“复制”到剪贴板。
+- **烧录增强**：烧录日志上限 2000 行并显示行数、新增“复制”；新增“最近烧录”记录
+  （最近 8 次：板卡、成功/失败、耗时、产物文件名或错误信息），结束事件时写入。
+- **探针信息**：`list_debug_probes` 在标识与 VID:PID 后追加序列号（若有）。
+- **兼容上游改动**：`../librekey` 的 `librekey-core` 将 `Platform` 拆分为
+  `Rng + UiPlatform`，同步把 `librepass-core` 的 `DesktopPlatform` 与桌面端
+  `ProductPlatform` 改为分别实现这两个 trait。
+- **测试**：`librepass-hardware` 18 项、桌面 18+2 项全部通过。
+
+### M2.4.4 设备信息与验收向导（同日）
+
+- **`librepass-hardware/src/diagnose.rs`**（新模块）：`expected_usb(BoardId)` 给出各板卡
+  预期 USB 身份（CH32V203 / STM32F411 → `1209:0002` FIDO HID；RP2040 → `1209:0003`；
+  六款 ESP32 USB Serial/JTAG → `303a:1001`；ESP32-C2 经 UART 桥接无原生 USB）；
+  `usb_devices(board)` 用 `nusb` 枚举并匹配，返回产品名/序列号/接口类别；
+  `read_device_info(board)` 用内嵌 `probe-rs` 会话读取目标名、内核数量与类型、内核状态
+  （中文映射）与出厂 UID（STM32F411 `0x1FFF_7A10`、CH32V203 `0x1FFF_F7E8`，3×u32）。
+  新增依赖 `nusb = "0.2"`；4 项单测，`librepass-hardware` 共 22 项通过。
+- **桌面“诊断与验收”卡片**（`render_main` 中位于板卡详情与烧录日志之间）：芯片信息块
+  （“读取芯片信息”按钮 → 后台线程 + channel，`tick` 轮询结果；ESP32 提示走串口控制台）；
+  5 项 bring-up 验收清单（固件产物 / 烧录成功 / USB 枚举 / 芯片信息或串口输出 / 板载功能，
+  带 ✓ ✗ • 三态与详情）；“标记板载功能通过/撤销”；“复制验收报告”导出 Markdown。
+- **测试**：桌面 19+2 项、`librepass-hardware` 22 项全部通过（新增
+  `bring_up_report_lists_checks_and_chip_info`）。
+
+
+### M2.4.5 固件构建集成（同日）
+
+- **`librepass-hardware/src/build.rs`**（新模块）：`plan(spec)` 生成与 librekey `just`
+  配方等价的 `cargo build` 参数（CH32/STM32/RP 直接构建；ESP32 追加
+  `--no-default-features --features <chip>` 并把共享的 `librekey-esp32` 复制为
+  `librekey-esp32c2/.../c6`）；`start(root, board)` 后台线程流式读取 stdout/stderr，
+  发送 `BuildEvent::Line` 与 `Finished { ok, cancelled, secs, detail }`；`cancel()`
+  标记取消并杀掉 cargo 进程。5 项单测（参数、成功/复制、失败、取消、无效工程目录）。
+- **产物查找修复**：`find_artifact` 在 `target/<triple>/release` 下同时查找打包名
+  （`librekey-*.elf`）与 cargo 实际裸二进制名；修复未 `just package` 时已构建固件
+  仍显示“未构建”的问题。
+- **板卡目录修正**：`build_recipe` 去掉多余的 `just ` 前缀（界面不再出现 “just just”），
+  ESP32 配方更正为 `build-esp32c2/c3/c5/c6/c61/h2`。
+- **桌面集成**：板卡详情新增“构建固件 / 重新构建”与“停止构建”，构建与烧录互斥；
+  右栏底部新增“构建日志”卡片（状态点、行数、复制、清空、已编译 crate 数与耗时），
+  完成后自动 `refresh()` 刷新产物与验收清单，并弹出完成提示。`start_build` 记录
+  `$ cargo build ...` 命令行到日志。
+- **实测**：在 `../librekey` 实际执行 GUI 使用的 CH32V203 与 ESP32-C6 构建命令均成功
+  （增量 2.8s / 6.5s），产物可被 `find_artifact` 找到。
+- **测试**：`librepass-hardware` 27 项、桌面 19+2 项全部通过。
+
+
+### M2.4.6 工程环境自检（Doctor，同日）
+
+- **`librepass-hardware/src/doctor.rs`**（新模块）：`check(root)` 只读检查 LibreKey 工程
+  （`Cargo.toml` 版本、`.git/HEAD` 短 commit，支持 loose ref / 分离头 / packed-refs）、
+  `rustc`/`cargo`/`just`（`find_tool` 同时查 `PATH` 与 `~/.cargo/bin`，解决 macOS 从
+  Finder 启动 GUI 找不到 cargo 的问题）、四个固件构建目标（优先
+  `rustup target list --installed`，缺失时扫描 `<sysroot>/lib/rustlib`）、ESP32 分区表；
+  `DoctorReport::{ready, missing_count, install_command, identity, report_lines}`。
+  5 项单测，`librepass-hardware` 共 32 项通过。
+- **构建走同一个 cargo 解析**：`build::start` 改用 `doctor::find_tool("cargo")`。
+- **桌面侧栏“环境自检”卡片**（固件目标下方）：状态 pill（全部就绪 / 缺少 N 项）+
+  “重检”按钮；逐项 ✓/✗/• 行（构建目标用等宽字体 + 已安装/未安装，缺失时显示可复制的
+  `rustup target add ...`）；底部汇总修复命令与“复制”；后台线程 + channel，`tick`
+  轮询结果；顶栏“刷新”同步重检。验收报告追加“## 环境自检”一节。
+- **测试**：桌面 19+2 项、`librepass-hardware` 32 项全部通过。
+
+
+### M2.4.7 认证器管理与 BLE 配对（同日）
+
+- **`librepass-hardware/src/manage.rs`**（新模块）：无外部 CLI 的 CTAP2 管理客户端。
+  CBOR 解析/编码复用 `librekey-core::cbor`，自实现 CTAPHID 分帧（INIT / CBOR，
+  广播 CID 与服务端分片拼包，忽略 KEEPALIVE）、`Transport` trait 与基于 `hidapi`
+  的 `HidTransport`（64 字节报告前导 `0x00`）。`list_fido_devices()` 过滤 usage page
+  `0xF1D0` / usage `0x01`；`CtapClient` 提供 `info`、`pin_retries`、`set_pin`、
+  `change_pin`、`toggle_always_uv`、`set_min_pin_length`；PIN/UV Auth Protocol 1
+  走 ECDH P-256 + HKDF 协商共享密钥、AES-256-CBC 零 IV、`pinUvAuthParam` 为
+  HMAC-SHA-256 截断 16 字节（authenticatorConfig 前缀 `0xFF*32 || 0x0D || subCmd`）。
+  `read_status` / `run_action` 返回刷新后的 `DeviceStatus`。6 项单测，其中
+  `virtual_authenticator_full_pin_and_config_lifecycle` 用 `librekey-core` 内存认证器
+  端到端覆盖 GetInfo → 设置 PIN → PIN 重试 → 修改 PIN → 切换 alwaysUv → 设置最小
+  PIN 长度与强制修改（此前 `authenticatorConfig` 返回 `0x12` 的根因是 CBOR map
+  头与实际键数不一致，已修复）。
+- **`librepass-hardware/src/ble.rs`**（新模块）+ **串口写入**：ESP32 广播名映射
+  （`LibreKey-C2/C3/C5/C6/C61/H2`）、6 位 Passkey 校验、串口控制台行解析为
+  `BleEvent`（发现窗口 / 广播启停 / 配对码提示与重输 / 超时 / 取消 / 主机连接 /
+  配对完成与失败 / 断开 / 认证器重置清除绑定）；`SerialSession::write` 通过
+  `try_clone` 的独立写句柄向串口写入数据并 flush。
+- **macOS IOKit 并发修复**：`hidapi` 的 `hid_enumerate` 与 `serialport` /
+  `probe-rs` 的 IOKit 枚举并发会在 macOS 抛 Objective-C 异常导致进程中止（并行测试
+  稳定复现）。`librepass-hardware` 新增进程级 `lock_hardware_enum()`，串行化
+  `list_ports`、`list_debug_probes`、`usb_devices`、`list_fido_devices` 与
+  `HidTransport::open`；桌面端在烧录或认证器操作进行中暂停周期性刷新与重扫。
+- **桌面“硬件设备”页**：右栏“串口监视”下方新增“认证器管理”卡片（FIDO HID 设备
+  列表与选择、扫描/读取状态、固件版本/协议/传输/选项/最小 PIN/常驻凭据/PIN 重试
+  状态块、当前 PIN 与新 PIN 掩码输入、设置/修改 PIN、alwaysUv 开关、最小 PIN 长度
+  与强制修改开关、内联错误提示）和“BLE 配对”卡片（阶段 pill、60 秒发现窗口倒计时
+  与进度条、广播名提示、6 位配对码输入与经串口发送、步骤说明、最近事件与时间）。
+  `AppView::on_key_down` 将硬件页按键转交 `HardwarePage::handle_key`（Esc / Enter /
+  Backspace / 可打印 ASCII，按字段限制长度；配对码提示时自动聚焦）。
+  `manage_ui.rs` 新增 3 项状态机/倒计时单测。
+- **兼容性修复**：`librepass-sim` 的 `SimPlatform` 适配兄弟项目 `librekey-core`
+  的 `Rng + UiPlatform` trait 拆分（工作区检查恢复通过）。
+- **测试**：`cargo test --workspace` 全部通过（`librepass-hardware` 41 项、桌面 22 项、
+  sim/core/cli/bridge 等全部通过）；并行桌面测试连续 8 次通过。BLE 配对与认证器
+  真实硬件验收待用户插板测试。
+
+
+### M2.4.8 修复旧版 vault 快照导致桌面启动失败（同日）
+
+- **现象**：`just desktop` 报
+  `librepass-desktop: protocol error: cannot enable onboard PIN mode: Processing`。
+- **根因**：兄弟项目 `librekey-core` 的持久化状态布局升级到 `LKS5`，本机原有
+  `~/Library/Application Support/librepass/vault.dat` 仍是旧版 `LKS4` 快照；
+  `State::load` 将旧版视为 `Corrupt`，引擎进入 `state_corrupt` 锁定态，随后
+  `set_uv_mode(true)` 返回 `CtapError::Processing`，桌面端直接退出。
+- **修复**：`FileStorage::has_legacy_snapshot` / `reset_legacy_snapshot` 识别
+  `LKS<n> != STATE_MAGIC` 的旧快照，按固件“格式升级清空旧状态”的策略清空并保持
+  原加密设置（口令/盐/密钥不变）持久化空快照；`Runtime::spawn` 启动时自动迁移并在
+  活动日志提示“旧版认证器状态快照已重置”。若当前格式快照真正损坏，则不再阻止启动：
+  记录告警并停留在 clientPIN 模式。
+- **验证**：新增运行时回归测试 `legacy_vault_snapshot_is_reset_instead_of_fatal`；
+  用本机旧 `vault.dat` 副本启动桌面端进程保持运行且文件内已写入 `LKS5` 新快照。
+
+### M2.4.9 排查 ESP32-C3 烧录失败并增强 espflash 连接兜底（同日）
+
+- **现象**：用户插入 ESP32-C3 开发板后烧录失败，桌面端报
+  `The bootloader returned an error`。只读诊断确认端口、固件产物、
+  `firmware/esp32/partitions.csv` 与 `validate` 均正常，总线枚举为 CH343/CH9102
+  USB-UART（`1a86:55d3`「USB Single Serial」）。
+- **定位**：
+  - 默认带 stub 连接在 `MemData` 阶段失败：`Received message has invalid CRC`；
+  - 关闭 stub 后 ROM 可完成 sync/detect/`checksum_md5`，但 `FlashData` 与
+    `ReadFlash` 仍出现 `InvalidCrc` / 超时；
+  - macOS 内核日志显示该 USB 设备反复 `hardware connection lost`，随后
+    `AppleUSBHostPort::terminateDevice ... hardware port disabled`，即 USB 链路
+    在传输中掉线并被系统禁口，属于数据线/转接/供电侧不稳定，而非芯片或固件问题。
+- **改进**：
+  - `flash.rs` 用 `Flasher::try_connect` 优先尝试 stub，失败后拿回连接自动改用
+    ROM 直接烧录重试，并在日志提示“加载烧录 stub 失败…改用 ROM 直接烧录重试”；
+  - 错误信息展开 `source()` 链（保留 `InvalidCrc` 等真实原因），并对
+    `invalid crc` / `timeout` / `connection lost` / `device not found` 追加
+    “USB 串口链路不稳定：请更换数据线或直连电脑 USB 口后重试”的提示；
+  - `usb_port_info` 的 `serialport::available_ports()` 纳入
+    `lock_hardware_enum()`，避免与 UI 刷新并发枚举 IOKit。
+  - 删除临时诊断示例 `examples/hw_diag.rs`。
+- **待硬件确认**：待用户更换数据线/直连 USB 口并重新插板后复测烧录。
+
+### M2.4.10 主机侧 BLE 扫描/连接与 BLE 认证器状态读取（同日）
+
+- **背景**：早期 BLE 配对卡片只解析串口日志并提示用户在系统蓝牙设置里手动
+  搜索/连接，`librepass-hardware` 没有任何主机侧 BLE 能力；现补上应用内扫描与连接。
+- **硬件层**（`librepass-hardware`）：
+  - 新增 `ble_host`（依赖 `btleplug 0.13` + 单线程 Tokio 运行时后台线程）：
+    8 秒 BLE 扫描并按 `LibreKey-*` 名称或 FIDO `0xFFFD` 服务过滤；
+    connect → `discover_services` → 校验 `fidoControlPoint`(F1D0FFF1) /
+    `fidoStatus`(F1D0FFF2) / `fidoControlPointLength`(F1D0FFF3) /
+    `fidoServiceRevisionBitfield`(F1D0FFF4，要求 `0x20`) → 读取长度与版本 →
+    订阅 `fidoStatus` → FIDO `PING`（`librepass-ble`）验证加密链路；
+    连接/验证/断开/错误事件经通道回传，`Ctap` 命令支持 FIDO `MSG` 帧分片
+    （`min(ControlPointLength, MTU-3)`）与通知重组（`KEEPALIVE` 顺延超时、
+    `ERROR` 映射可读文案）。
+  - `librekey-ble` 以路径依赖引入，复用其 `FidoFrameSplitter` /
+    `FidoFrameAssembler` 与错误码常量。
+  - `manage` 层抽出 `CtapChannel` trait：`CtapHidChannel`（原 CTAPHID 逻辑）与
+    `BleCtapChannel`（FIDO BLE `MSG` 帧），`CtapClient<C>` 的 GetInfo / clientPIN /
+    authenticatorConfig 命令与 PIN/UV Auth Protocol 1 实现不改；新增
+    `read_status_ble` / `run_action_ble`。
+- **桌面端**（`librepass-desktop`）：BLE 卡片新增“主机蓝牙（扫描 / 连接）”区：
+  扫描/停止扫描、设备列表（名称 · 地址 · RSSI + `FIDO 0xFFFD` 标记，点击选中）、
+  连接/断开、连接中与链路状态（等待配对/PING 验证 → 已验证 · RTT）、错误提示与
+  可操作建议；串口收到发现窗口/广播日志时自动开始扫描；链路验证后可“读取认证器
+  状态”并复用认证器管理状态块。新增 `ble_ui.rs` 与状态机单测；
+  `BleHost` 随硬件页关闭而退出后台线程。
+- **验证**：`cargo test --workspace` 全绿（`librepass-hardware` 47 项，含主机 BLE
+  帧/过滤/长度解析等新增单测；`librepass-desktop` lib 25 项，含 BLE UI 状态单测 3 项）；
+  `just check` 与 `cargo build -p librepass-desktop` 通过。
+- **待硬件确认**：应用内扫描 → 连接 → 系统配对码弹窗 → 串口输入配对码 → PING
+  验证 → 读取认证器状态的实机链路（需 ESP32 开发板 + 串口）。
+
+### M2.4.11 线路 2（bridge 直连 BLE LibreKey）+ Just Works 无 PIN 兼容 + UI pump 重入崩溃修复（同日）
+
+- **线路 2（`librepass-bridge` 直连 BLE）**：
+  - 新增 `crates/librepass-bridge/src/ble.rs`：`BleTransport` 在 bridge 进程内维护
+    一个长生命周期 `BleHost` 会话（首次请求 8 秒扫描 `LibreKey-*` / FIDO `0xFFFD`
+    设备 → connect → 读取 GATT → 订阅 `fidoStatus` → FIDO `PING` 验证），已验证链路
+    在后续 `create/get` 请求间复用；链路断开后由事件清理状态，下次请求重新扫描
+    （固件仅在 BOOT 60 秒窗口广播）。`BleCtap2` 实现 `webauthn::Ctap2Channel`：把
+    `[cmd, params…]` 作为 FIDO `MSG` 载荷经 `BleControl::ctap` 发送，解析响应首字节
+    CTAP 状态并映射 `DeviceError`（`0x00` 后为 CBOR；超时映射 `Timeout`）。
+  - `lib.rs` 新增 `Transport { Auto, Tcp, Ble }`：`Bridge::new` 仍为 TCP（兼容现有
+    测试/调用）；`Bridge::with_transport` 支持 `auto`（先 TCP，连不上再走 BLE）、
+    `ble`、`tcp`。`status` 返回 `transport` 字段（TCP 含 `upstream`/`channel`；BLE 含
+    `device{id,name,address,mtu,controlPointLength,serviceRevision,verified}`/`rttMs`/
+    `adapter`）。BLE 注册结果的 `transports` 报 `["ble"]`；错误映射带 BLE hint。
+  - `main.rs` 新增 CLI：`--transport auto|tcp|ble`、`--ble` / `--tcp`、`--ble-name`、
+    `--ble-scan-secs`，环境变量 `LIBREPASS_BRIDGE_TRANSPORT` / `LIBREPASS_BLE_NAME` /
+    `LIBREPASS_BLE_SCAN_SECS`；native-messaging 默认 `auto`（无 TCP 守护进程时自动走
+    BLE，无需改 Chrome 启动参数）。
+  - 扩展 `popup.js` 状态展示兼容 BLE（设备名/地址/MTU/RTT）；`README.md`、
+    `extensions/chrome/README.md`、`docs/platforms.md`、`docs/design/product-gui.md`
+    同步线路 2 说明。
+- **BLE 无 PIN（Just Works）兼容**：固件已为 `NoInputNoOutput` Just Works（无配对码，
+  系统允许配对请求后自动加密绑定）。`ble_host` 文档/超时提示/`ble_error_hint` 改为
+  不再要求配对码（仅当系统显示 6 位码时才提示经串口输入）；桌面 BLE 卡片只有在串口
+  收到 `PasskeyPrompt`（旧版 KeyboardOnly 固件）时才显示“配对码”输入行与“发送配对码”
+  按钮，Just Works 流程从主机已连接到已配对自动完成；链路等待文案改为“等待链路加密 /
+  PING 验证…”。
+- **UI pump 重入借用修复（`ui.rs:1831` panic）**：`spawn_ui_pump` 新增 `window_alive`
+  原子标记（`open_window_for` 置真、`hide_to_tray` 置假）；窗口存活时用
+  `WeakEntity::update_in`（内部 `try_borrow_mut`）执行 tick，遇到 macOS 输入事件派发
+  期间重入主队列（App 已被可变借用）时直接跳过本次 tick 并在 16 ms 后重试，不再触发
+  `RefCell already borrowed` panic（避免跨 FFI abort）；隐藏到托盘（无窗口句柄）仍走
+  原 `update` 路径。tick 逻辑抽为 `AppView::tick_ui`。
+- **验证**：`cargo test --workspace`、`just check`、`cargo build -p librepass-desktop`
+  结果见交付说明；`librepass-bridge` 新增传输解析与 BLE CTAP 响应解析单测。
+- **待硬件确认**：`librepass-bridge --ble --check` 与浏览器扩展经 BLE 直连完成
+  create/get；桌面 BLE Just Works 连接（无配对码）实机验证。
