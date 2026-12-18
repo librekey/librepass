@@ -87,9 +87,10 @@ impl DeviceInfo {
             max_credential_id_length: u64_or(8),
             transports: strings(9),
             algorithms,
-            min_pin_length: u64_or(0x0C),
-            firmware_version: u64_or(0x0D),
-            remaining_discoverable_credentials: u64_or(0x13),
+            // Key numbers per CTAP 2.1 Proposed Standard (2021-06-15).
+            min_pin_length: u64_or(0x0D),
+            firmware_version: u64_or(0x0E),
+            remaining_discoverable_credentials: u64_or(0x14),
         })
     }
 

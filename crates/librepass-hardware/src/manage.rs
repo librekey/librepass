@@ -488,13 +488,14 @@ impl AuthenticatorInfo {
             max_msg_size: root.get(5).and_then(Val::as_u64),
             pin_protocols,
             transports: strings(9),
-            min_pin_length: root.get(0x0C).and_then(Val::as_u64),
-            firmware_version: root.get(0x0D).and_then(Val::as_u64),
-            force_pin_change: root.get(0x0E).and_then(|v| match v {
+            // Key numbers per CTAP 2.1 Proposed Standard (2021-06-15).
+            force_pin_change: root.get(0x0C).and_then(|v| match v {
                 Val::Bool(b) => Some(*b),
                 _ => None,
             }),
-            remaining_credentials: root.get(0x13).and_then(Val::as_u64),
+            min_pin_length: root.get(0x0D).and_then(Val::as_u64),
+            firmware_version: root.get(0x0E).and_then(Val::as_u64),
+            remaining_credentials: root.get(0x14).and_then(Val::as_u64),
         })
     }
 
@@ -559,7 +560,15 @@ impl<T: Transport> CtapHidChannel<T> {
         if payload[12] != 2 {
             return Err(format!("不支持的 CTAPHID 协议版本：{}", payload[12]));
         }
-        channel.cid = cid;
+        // CTAP 2.1 §8.2.9.1.3: the reply travels on the channel the INIT was
+        // sent on (the broadcast channel); the newly allocated CID is in the
+        // payload, not in the packet's CID field.
+        let _ = cid;
+        let allocated = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
+        if allocated == 0 || allocated == BROADCAST_CID {
+            return Err("CTAPHID INIT 响应无效".to_string());
+        }
+        channel.cid = allocated;
         Ok(channel)
     }
 
